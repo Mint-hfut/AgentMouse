@@ -44,6 +44,7 @@ internal static class Ocr {
         }
     }
     internal static bool Available {get{return GetEngine()!=null;}}
+    internal static string RecognitionLanguage {get{var active=GetEngine();return active==null?"":active.RecognizerLanguage.LanguageTag;}}
     private static string Normalize(string text){
         if(string.IsNullOrEmpty(text))return "";
         var sb=new StringBuilder(text.Length);

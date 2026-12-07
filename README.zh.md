@@ -1,49 +1,47 @@
 # AgentMouse
 
-[Code signing policy（代码签名政策）](docs/code-signing-policy.md) · [隐私说明](docs/privacy-policy.md)。SignPath Foundation 申请已于 2026-11-16 提交，正在等待审核，当前发行文件尚未签名。
-
-**0.7.0-beta.19 已通过本机 Codex 端到端验收。** 2026-11-16，Codex 通过已安装的 Full 插件，在后台恢复微信、打开关联邮箱并读取收件箱首封邮件。恢复和三次点击的回执中，前台与键盘焦点保持不变。Agent 指针不可见，用户随后确认微信和邮箱均可正常手动点击。记录已脱敏。[Codex 验收记录](docs/test-results/codex-background-mail-2026-11-16.json)
-
-独立 WinForms、Qt 窗口同时覆盖了实际按钮事件、后台滚动、隐藏/最小化恢复和输入保护。兼容范围以实测能力为准。历史故障记录与无障碍提供方隔离仍保留。[兼容性与限制](docs/compatibility.md)
-
-当前构建为 `0.7.0-beta.19`。控制器采用主屏右下角迷你状态窗，Agent 鼠标保持不可见。点击“终止”会取消输入、释放按键并关闭窗口与控制进程。已授权的任务由 MCP 启用输入。
-
-beta.17 另经真实 Codex 调用已安装插件，在临时 Qt 窗口完成按钮业务事件与后台滚动，操作前后图像及保护回执均已核对。[beta.17 的 Codex 测试](docs/test-results/codex-owned-fixture-2026-11-06.json)
-
-**让 AI Agent 在后台操作电脑，Agent 指针与用户鼠标解耦，不和你抢鼠标。**
+**让 AI Agent 在 Windows 后台操作应用，使用独立于用户鼠标的指针。**
 
 [English](README.md) · [兼容性与实测记录](docs/compatibility.md) · [下载](https://github.com/Mint-hfut/AgentMouse/releases)
 
-项目包含 Windows 控制程序、MCP 服务、Agent Skills 和安装脚本，接入 **Claude Code、Codex、ZCode、WorkBuddy、DSH**。无需虚拟机或分屏。
+项目包含 Windows 控制程序、MCP 服务、Agent Skills 和安装脚本，接入 **Claude Code、Codex、ZCode、WorkBuddy、DSH**。
 
-网页任务使用 **Browser Bridge**：取得真实标签页画面，按图像坐标发送鼠标按下、移动、释放；沿用当前 Chrome 和登录状态，不依赖网页 DOM 选择器、脚本点击或逐网站接口。桌面软件另有通用 Windows 采集和窗口消息通道。
+**当前 `main` 源码版本为 `0.8.0-beta.4`。** 可在 [Releases](https://github.com/Mint-hfut/AgentMouse/releases) 下载 Windows ZIP，也可从 `main` 构建。
 
-**当前为测试版。** 融合服务已通过真实 Windows 控件到后台点击，以及 Chrome 完全被前台窗口遮挡时的十项鼠标检查。[融合桌面记录](docs/test-results/fusion-desktop-2026-11-04.json)。这不代表所有应用或真实验证码均兼容。
+网页任务使用 **Browser Bridge**，通过 Chrome 调试接口读取真实标签页画面并按坐标发送输入，可沿用当前浏览器资料和登录状态。桌面应用使用 Windows 原生窗口采集和输入通道。
+
+控制器采用主屏右下角的迷你状态窗，Agent 指针保持不可见。点击“终止”会取消输入、释放按键并关闭控制器。用户授权后，Agent 可通过 MCP 启用输入。
+
+[代码签名政策](docs/code-signing-policy.md) · [隐私说明](docs/privacy-policy.md)。当前发行文件尚未签名。
 
 ## 两个独立版本
 
-本次更新同时提供 Core 和 Full。请使用对应版本的完整 ZIP，以保留原生保护库、清单与运行依赖。
-
 | 版本 | 内容 | Python / Windows-MCP | MCP |
 |---|---|---|---|
-| **AgentMouse Core** | 我们的独立鼠标、截图、窗口保护、MCP/插件/技能 | 不包含，也不需要 | 11 工具 |
-| **AgentMouse Full** | Core + Windows-MCP 系统工具/控件树 + 融合适配层 | 自带 Python 和依赖，无需单独安装 | 26 工具名 |
+| **AgentMouse Core** | 后台指针、截图、本地文字识别、输入与窗口保护 | 不包含，也不需要 | `pointer_*` |
+| **AgentMouse Full** | Core + Windows-MCP 系统工具、目标控件与融合适配层 | Full 发行 ZIP 自带 Python 和依赖 | `App`、`FindText`、`Batch`、`Snapshot` 等 |
 
-Core 可单独运行和构建，Full 通过适配层复用 Core。我们的实现与上游贡献见[模块设计](docs/architecture.md)。Full 中独立键盘/批量输入仍未开放，相关接口明确返回不支持。
+Core 可单独运行和构建，Full 通过适配层复用 Core。[模块设计与上游贡献](docs/architecture.md)
 
 ## Windows-MCP 融合模式
 
-新增融合版：Windows-MCP 的系统工具、目标控件树 + AgentMouse 后台截图与鼠标，统一提供 **26 个工具**。真实 Windows 控件标签到后台点击，以及被前台 ChatGPT 完全遮挡的 Chrome 十项检查均已通过。[融合能力、限制和用法](docs/fusion.md)。
+- `App` 可查找正在运行的应用，在后台启动受支持的应用，也可恢复受支持的最小化或托盘窗口。启动或恢复后，通过 `Snapshot` 或 `FindText` 重新观察目标。
+- `FindText` 使用 Windows 已安装的 OCR 语言识别原生窗口中的文字，直接返回文字、屏幕坐标和观察编号，无需传回截图。传入 `scroll_loc` 可在滚动列表中查找。
+- `Batch` 可对同一目标连续执行最多 30 步操作，包括点击、移动、拖动、滚动、打字、快捷键和等待。设置 `screenshot_after=True` 可获取最后一张截图和新的观察编号。继续操作前请核对应用状态。
+- `Type` 和 `Shortcut` 可向指定原生窗口或已连接的浏览器标签页发送文字和快捷键。原生文字输入验证同时检查局部图像变化与 OCR 匹配结果。
+
+[当前工具用法](skills/agentmouse/SKILL.md) · [融合模式配置](docs/fusion.md)
 
 ## 一键安装到智能体
 
 需要 Windows x64、**Node.js 18+ x64（含 npm）** 和 .NET Framework。原生被遮挡窗口采集要求 Windows 10 1903+。
 
-下载 [Windows ZIP](https://github.com/Mint-hfut/AgentMouse/releases)，解压后双击 **`install.cmd`**，选择 Core 或 Full 下载包；各自默认加载对应引擎，安装时只需选择智能体。两版均不要求用户安装 Python 或 uv。源码方式：
+从 [Releases](https://github.com/Mint-hfut/AgentMouse/releases) 下载 Core 或 Full 的 ZIP，解压后双击 **`install.cmd`**，选择要接入的智能体。如需从 `main` 安装，在 PowerShell 中运行以下命令。
 
 ```powershell
 git clone https://github.com/Mint-hfut/AgentMouse.git
 cd AgentMouse
+$env:AGENTMOUSE_GCC = ./scripts/get-guard-compiler.ps1
 .\install.cmd
 ```
 
@@ -80,9 +78,9 @@ node agentmouse.mjs browser-stop
 
 控制器目前为中文界面；Chrome 可能显示标准调试提示。当前一次只使用一个配对的浏览器资料和一个控制 Agent。
 
-## 鼠标能力
+## Core 输入与采集工具
 
-融合模式的工具见上方链接；以下为原生模式 11 工具。
+下表列出 Core 的 MCP 工具。Core 也可将网页输入发送到已配对的 `browser:` 标签页。
 
 | MCP 工具 | 功能 |
 |---|---|
@@ -91,18 +89,22 @@ node agentmouse.mjs browser-stop
 | `pointer_list_windows` | 窗口身份、可见性、坐标、前后台、层级及浏览器标签页 |
 | `pointer_list_apps` | 按名称查询已运行进程，包括隐藏、托盘中的应用 |
 | `pointer_inspect_window` | 只读获取指定窗口的控件名称、类型及坐标 |
-| `pointer_observe` | 桌面截图、真实后台窗口表面或浏览器视口画面 |
-| `pointer_move` | 默认仅更新不可见的 Agent 坐标；带浏览器观察编号时移动/悬停页面虚拟指针 |
-| `pointer_click` | 左右键；`clickCount=2` 双击，或 `holdMs` 长按 |
+| `pointer_observe` | 采集桌面、原生窗口或浏览器视口画面。原生截图支持 JPEG、PNG、尺寸限制和区域裁剪。 |
+| `pointer_read_text` | 识别原生窗口文字，返回文字、坐标和观察编号 |
+| `pointer_scroll_find` | 滚动原生窗口并用本地文字识别查找目标 |
+| `pointer_move` | 更新 Agent 坐标，带匹配的观察编号时可在目标上移动或悬停 |
+| `pointer_click` | 支持左键、右键、中键和侧键，最多三击，也可长按或附加虚拟修饰键 |
 | `pointer_drag` | 按下、沿可选 `path` 路径移动、释放，可控制时长 |
-| `pointer_scroll` | 浏览器及受保护 Qt 窗口的垂直滚轮；其他窗口使用可见滚动条控件 |
+| `pointer_scroll` | 在受支持的原生窗口和浏览器标签页内发送垂直或水平滚轮输入 |
+| `pointer_type` | 向指定窗口或标签页输入 Unicode 文本 |
+| `pointer_key` | 向指定窗口或标签页发送按键和快捷键 |
 | `pointer_pause` | 暂停输入并释放按键和采集资源 |
 
 没有长期绑定某个目标。每次点击、拖动、滚动都必须明确提供目标 `windowId` 和对应的观察编号；目标不符直接拒绝。有窗口编号时默认采集该窗口的真实画面，不会把遮挡它的前台画面裁剪后当成后台画面。桌面总览之后的动作同样需要明确目标，下一次可重新观察其他窗口。
 
-启动应用前先用 `pointer_list_apps` 检查进程；没看到窗口不代表程序没运行。隐藏、最小化窗口可以发现，但不能直接截图或点击，也不会擅自恢复或再次启动。借鉴 Windows-MCP 的语义观察方式，新增原生 .NET UIAutomation 控件查询；没有引入 Python 或其前台鼠标、键盘操作。部分自绘应用只能读到标题栏。
+启动应用前先用 `pointer_list_apps` 检查进程。隐藏、最小化和托盘中的应用可能仍会出现在进程列表中。对受支持的窗口，可先用 Full 的 `App` 恢复，再获取画面。`pointer_inspect_window` 通过 .NET UI Automation 读取应用公开的控件。
 
-截图在独立进程中完成并在返回图像前释放资源。原生操作后，若时间戳没有前进或图像内容不变，会返回 `inputAllowed=false` 并拦截后续点击。即使图像有变化，也必须确认业务结果。用户已明确授权本次任务时，Full 可用 `pointer_open(allow_input=true)`、Core 可用 `pointer_open(allowInput=true)` 自行启用，无需反复手动确认；默认启动仍暂停。
+原生窗口截图在隔离进程中完成。操作回执出现警告或图像没有变化时，请先重新观察目标，确认应用实际状态再决定是否重试。
 
 **以返回的坐标空间为准：** 原生图像用屏幕物理像素；浏览器图像用视口 CSS 像素。两者都返回原点和缩放：
 
@@ -111,21 +113,27 @@ x = screenshot.x + imageX * screenshot.scaleX
 y = screenshot.y + imageY * screenshot.scaleY
 ```
 
-观察编号 15 秒过期、输入后单次消耗。必须再次看图确认效果，`inputDelivered` 不等于业务完成。中断时尝试释放按键；释放未确认则禁止继续输入。强制结束所有进程无法保证完整清理。
+Core 默认在指针操作后消耗观察编号。传入 `keepObservation=true` 可在同一目标复用，期限和次数以返回的 `validForMs` 和 `maxUses` 为准。目标或布局变化时应重新观察。`inputDelivered` 表示输入已送达，实际结果仍需在应用中确认。
 
 ### 为什么不直接向后台 Chrome 发系统鼠标消息？
 
 Chrome 在部分鼠标按下处理中会主动置前并激活窗口。普通网页优先使用 Browser Bridge，直接向页面发送鼠标输入。原生路径使用目标 UI 线程的激活保护与虚拟指针查询，按实际能力验证。已通过的内嵌邮箱窗口采用该原生路径。
 
-通用 Windows 消息的兼容性取决于应用；最小化/系统隐藏窗口、独立键盘、跨应用系统拖放不保证支持。触摸为实验功能，不会作为后台兜底。
+通用 Windows 消息的兼容性取决于应用。托盘恢复需要可验证的应用自有入口。系统隐藏的窗口和跨应用系统拖放尚未通过验证。
 
 ## 测试到了什么程度
+
+`0.8.0-beta.4` 已通过本地 Windows 构建、`npm test`、状态测试和 10 项 Fusion Python 单元测试。额外的原生路由测试被窗口层级保护拦截。首次 GitHub Actions 运行未通过中文 OCR 检查。自测已改为按 Windows 当前选用的 OCR 语言选取样例。[首次 GitHub Actions 记录](https://github.com/Mint-hfut/AgentMouse/actions/runs/47821336586)
+
+2026 年 11 月 16 日，Codex 使用已安装的 `0.7.0-beta.19` Full 插件，在后台恢复微信、打开关联邮箱并读取收件箱首封邮件。恢复和三次点击均保留前台窗口与键盘焦点，Agent 指针保持不可见，用户随后确认两个应用均可手动点击。更早的 beta.17 验证了 Qt 按钮事件和滚动。[Codex 邮箱验收](docs/test-results/codex-background-mail-2026-11-16.json) · [Qt 窗口测试](docs/test-results/codex-owned-fixture-2026-11-06.json) · [融合桌面记录](docs/test-results/fusion-desktop-2026-11-04.json)
 
 真实扩展链路已验证本地组件：左键、右键、滚轮、滑块、带转折路径的拼图式拖动、长按、双击、顺序点选、HTML5 拖放，以及拖动中暂停后释放。断言同时检查**页面状态和截图像素**，不是只看“发送成功”。
 
 这些是**本地交互验证，不是真实验证码服务验收**。真实站点还会检查设备、轨迹和风险信号，可能需要人完成。桌面不抢前台、客户端原生安装和无界面组件测试的证据分别记录在[验证说明](docs/compatibility.md)，失败结果也会保留。
 
 ## 配置、备份与卸载
+
+源码仓库包含可选的[前台窗口守护脚本](https://github.com/Mint-hfut/AgentMouse/blob/main/scripts/background-watchdog.ps1)。脚本运行时可能调整受监控应用的窗口顺序和前台焦点。可用 `-DryRun` 预览其行为。
 
 运行目录位于 `%LOCALAPPDATA%\AgentMouse`，融合模式使用 `-fusion` 后缀。原生插件升级复用已注册的自有 marketplace 路径，宿主按插件版本缓存载荷。Windows 打包应用路径会解析为可供其他进程访问的物理路径。浏览器配对目录 `~/.agentmouse/browser` 使用每用户密钥和仅监听本机的认证服务，密钥及私人浏览器资料不进仓库。
 

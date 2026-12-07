@@ -1,49 +1,47 @@
 # AgentMouse
 
-[Code signing policy](docs/code-signing-policy.md) · [Privacy policy](docs/privacy-policy.md). The SignPath Foundation application was submitted on November 16, 2026 and is awaiting review. Current binaries are unsigned.
-
-**0.7.0-beta.19 passed a local Codex end-to-end run on November 16, 2026.** The installed Full plugin restored WeChat in the background, opened its associated mailbox, and read the first inbox message. Restore and three click receipts preserved foreground and keyboard focus. The Agent pointer stayed invisible, and the user subsequently confirmed normal physical clicks in both applications. Private mail contents are excluded. [Codex acceptance](docs/test-results/codex-background-mail-2026-11-16.json)
-
-The current build is `0.7.0-beta.19`. A mini status window sits at the primary display's bottom-right corner, with an invisible Agent pointer. Its Stop button cancels input, releases held buttons, and closes the controller. Authorized tasks enable input through MCP.
-
-Codex also exercised the installed beta.17 plugin against a disposable Qt window. A real button callback and scrollbar change passed with fresh images and unchanged foreground, keyboard focus and physical pointer receipts. [beta.17 Codex test](docs/test-results/codex-owned-fixture-2026-11-06.json)
-
-Separate WinForms and Qt fixtures cover actual button events, scrolling, lifecycle restoration, and input protection. Compatibility follows tested capabilities. Historical incidents and accessibility-provider containment remain documented. [Compatibility](docs/compatibility.md)
-
 **Background computer use for AI agents on Windows, with a pointer independent of your real mouse.**
 
 [中文](README.zh.md) · [Compatibility and evidence](docs/compatibility.md) · [Releases](https://github.com/Mint-hfut/AgentMouse/releases)
 
-Keep working while your agent observes and operates another app. AgentMouse combines a Windows controller, MCP server, reusable Agent Skills and installers for **Claude Code, Codex, ZCode, WorkBuddy and DSH**. No virtual machine or split screen.
+Keep working while your agent observes and operates another app. AgentMouse combines a Windows controller, MCP server, reusable Agent Skills and installers for **Claude Code, Codex, ZCode, WorkBuddy and DSH**.
 
-For web tasks, **Browser Bridge** reads real tab images and sends coordinate-based mouse input through Chrome's debugger API. It uses your existing browser/profile and does not rely on DOM selectors, injected clicks or per-site scripts. Native Windows capture/messages remain available for desktop apps.
+**Current source version: `0.8.0-beta.4`.** See [Releases](https://github.com/Mint-hfut/AgentMouse/releases) for prebuilt Windows ZIPs, or build from `main`.
 
-**Beta:** the fusion server passed native Windows control-label-to-background-input integration and ten covered-Chrome desktop checks. [Fusion desktop evidence](docs/test-results/fusion-desktop-2026-11-04.json). This does not guarantee every app or real CAPTCHA accepts automation.
+For web tasks, **Browser Bridge** reads real tab images and sends coordinate-based input through Chrome's debugger API. It uses your existing browser profile. Desktop apps use the native Windows capture and input path.
+
+The mini status window sits at the bottom right of the primary display. The Agent pointer stays invisible. The Stop button cancels input, releases held buttons, and closes the controller. Authorized tasks can enable input through MCP.
+
+[Code signing policy](docs/code-signing-policy.md) · [Privacy policy](docs/privacy-policy.md). Current release binaries are unsigned.
 
 ## Two independent editions
 
-Older downloads are not recommended during the WeChat incident; see the notice above.
-
 | Edition | Contents | Python / Windows-MCP | MCP |
 |---|---|---|---|
-| **AgentMouse Core** | Our independent pointer, capture, target guards, MCP/plugins/skills | Neither included nor required | 11 tools |
-| **AgentMouse Full** | Core + Windows-MCP system/control services + fusion adapter | Bundled Python and dependencies; no separate install | 26 tool names |
+| **AgentMouse Core** | Background pointer, capture, local OCR, input and target protection | Neither included nor required | `pointer_*` |
+| **AgentMouse Full** | Core + Windows-MCP system tools and target controls + fusion adapter | Included in Full release ZIPs | `App`, `FindText`, `Batch`, `Snapshot`, and more |
 
-Core builds and runs independently. Full calls Core through an adapter. [Module boundaries and contributions](docs/architecture.md). Independent keyboard/batch-input compatibility interfaces still return explicit unsupported errors.
+Core builds and runs independently. Full calls Core through an adapter. [Module boundaries and contributions](docs/architecture.md).
 
 ## Windows-MCP fusion
 
-Fusion combines Windows-MCP system tools/target-scoped controls with AgentMouse background capture/input in one **26-tool MCP server**. Native Windows label-to-input integration and ten covered-Chrome desktop cases passed. [Fusion setup, capabilities and limits](docs/fusion.md).
+- `App` discovers running apps, restores supported minimized or tray windows, and launches supported apps in the background. Get a fresh `Snapshot` or `FindText` result after showing or launching a window.
+- `FindText` uses installed Windows OCR languages to return text, screen coordinates and an observation ID for a native window without sending a screenshot. Pass `scroll_loc` to search a scrolling list.
+- `Batch` runs up to 30 clicks, moves, drags, scrolls, text entries, shortcuts or waits on a single target. Set `screenshot_after=True` for a final screenshot and a fresh observation ID. Confirm the resulting application state before continuing.
+- `Type` and `Shortcut` send input to a specific native window or bridged browser tab. On the native path, text verification checks for both a local image change and an OCR match.
+
+[Current tool usage](skills/agentmouse/SKILL.md) · [Fusion setup](docs/fusion.md)
 
 ## Install
 
 Requires Windows x64, Node.js **18+ x64** with npm and .NET Framework. Neither release requires a separate Python/uv installation: Core uses no Python, and Full bundles an isolated runtime. Developers building Full from source need uv. Native covered-window capture requires Windows 10 1903+.
 
-Extract the [Windows release ZIP](https://github.com/Mint-hfut/AgentMouse/releases), double-click **`install.cmd`**, and select your agents; each package defaults to its own Core/Full engine. From source:
+Download the Core or Full ZIP from [Releases](https://github.com/Mint-hfut/AgentMouse/releases), extract it, double-click **`install.cmd`**, and select your agents. To install from `main`, run the following in PowerShell.
 
 ```powershell
 git clone https://github.com/Mint-hfut/AgentMouse.git
 cd AgentMouse
+$env:AGENTMOUSE_GCC = ./scripts/get-guard-compiler.ps1
 .\install.cmd
 ```
 
@@ -80,9 +78,9 @@ node agentmouse.mjs browser-stop
 
 The controller UI is currently Chinese. Chrome may display its standard debugging indicator. Use one paired browser profile and one controlling agent at a time.
 
-## Native-only mouse and capture capabilities
+## Core input and capture tools
 
-The following 11-tool reference is for native-only mode. Fusion tool names and target/token arguments are documented in [fusion.md](docs/fusion.md).
+Core exposes the following MCP tools. The same Core server can route page input to paired `browser:` tabs.
 
 | Tool | Behavior |
 |---|---|
@@ -91,18 +89,22 @@ The following 11-tool reference is for native-only mode. Fusion tool names and t
 | `pointer_list_windows` | Native window identity, visibility, bounds, foreground, layers and connected browser tabs |
 | `pointer_list_apps` | Running processes by app name, including tray/hidden apps |
 | `pointer_inspect_window` | Read-only accessibility control names, roles and bounds for one HWND |
-| `pointer_observe` | Desktop image, native window surface, or real browser viewport image |
-| `pointer_move` | Logical coordinates only by default; with a browser observation, move/hover its virtual pointer |
-| `pointer_click` | Left/right click; `clickCount=2` double click or `holdMs` long press |
+| `pointer_observe` | Capture the desktop, a native window or a browser viewport. Native capture supports JPEG/PNG, size limits and region crops. |
+| `pointer_read_text` | Local OCR on a native window, returning text, coordinates and an observation ID |
+| `pointer_scroll_find` | Scroll a native window and search for text with local OCR |
+| `pointer_move` | Update Agent coordinates. With a matching observation, move or hover over the target. |
+| `pointer_click` | Left, right, middle and auxiliary buttons, with up to three clicks, hold and virtual modifiers |
 | `pointer_drag` | Press/move/release with optional intermediate `path` and bounded duration |
-| `pointer_scroll` | Browser wheel; native covered-window wheels are rejected, use scrollbar clicks |
+| `pointer_scroll` | Vertical and horizontal wheel input in supported native windows and browser tabs |
+| `pointer_type` | Send Unicode text to a specific window or tab |
+| `pointer_key` | Send keys and shortcuts to a specific window or tab |
 | `pointer_pause` | Pause input and release held buttons/captures |
 
 There is no permanent target binding. Every click/drag/scroll explicitly supplies the intended `windowId` and its fresh observation token; mismatches are rejected. Supplying a window ID defaults to real window capture, never a crop of the covering foreground app. A desktop overview has no fixed target; any input still needs an explicit intended window ID. Reobserve another target to switch apps/tabs.
 
-Query `pointer_list_apps` before launching an app: missing visible windows can mean a running tray/minimized app. Hidden/minimized windows are discoverable but cannot be captured or clicked; AgentMouse does not automatically restore them. `pointer_inspect_window` adds Windows-MCP-style semantic context using built-in .NET UIAutomation, without a Python runtime or foreground input tools. Some custom apps expose only window chrome.
+Query `pointer_list_apps` before launching an app. Hidden, minimized and tray apps can be discoverable through the process list. Use Full’s `App` to restore supported windows before observing them. `pointer_inspect_window` uses built-in .NET UI Automation to read the controls an app exposes.
 
-Native capture uses one isolated helper per screenshot and closes capture resources before returning pixels. Timeout or pause can stop that helper directly. After native input, unchanged pixels or an unchanged/older timestamp returns `inputAllowed=false`; stop rather than repeating clicks. A changed image still does not prove a business outcome.
+Native capture runs in an isolated helper. If an input receipt reports a warning or unchanged pixels, reobserve the target and check the actual application state before retrying.
 
 **Follow the returned coordinate space:** native captures use physical desktop pixels; browser images use viewport CSS pixels. Both return image origin and scaling metadata:
 
@@ -111,17 +113,23 @@ x = screenshot.x + imageX * screenshot.scaleX
 y = screenshot.y + imageY * screenshot.scaleY
 ```
 
-Observations expire after 15 seconds and are consumed by input. Verify the actual image/state afterward; `inputDelivered` is not business success. Cancellation/failure releases buttons where the channel remains available; an unconfirmed release blocks more input. Forced termination cannot guarantee all cleanup.
+Core consumes observation IDs after pointer actions by default. Use `keepObservation=true` to reuse an ID on the same target, within the returned `validForMs` and `maxUses` limits. Reobserve when the target or layout changes. `inputDelivered` reports delivery. Confirm the actual result in the application.
 
-Chrome can activate itself during mouse presses. Browser Bridge is the preferred webpage route. The native route protects the target UI thread's activation and virtual pointer queries, with compatibility checked from fresh images and receipts. The tested embedded mailbox used that native route. Restore requires a verified application-owned tray entry. Independent keyboard input, cloaked windows and cross-app system drag-and-drop remain outside the verified scope.
+Chrome can activate itself during mouse presses. Browser Bridge is the preferred webpage route. The native route protects the target UI thread's activation and virtual pointer queries, with compatibility checked from fresh images and receipts. The tested embedded mailbox used that native route. Tray restoration depends on a verified application-owned entry. Cloaked windows and cross-app system drag-and-drop remain outside the verified scope.
 
 ## Tested scope
+
+For `0.8.0-beta.4`, the local Windows build, `npm test`, state tests and ten Fusion Python unit tests passed. The separate native routing check was stopped by the window stacking guard. The first GitHub Actions run failed a Chinese OCR fixture. The self-test now selects samples for the active Windows OCR language. [Initial GitHub Actions run](https://github.com/Mint-hfut/AgentMouse/actions/runs/47821336586)
+
+On November 16, 2026, Codex ran the installed `0.7.0-beta.19` Full plugin end to end. It restored WeChat in the background, opened the linked mailbox and read the first inbox message. Restore and three clicks preserved foreground and keyboard focus. The pointer stayed invisible, and the user confirmed that physical clicks still worked in both apps. Earlier beta.17 tests covered a real Qt button callback and scrolling. [Codex mailbox test](docs/test-results/codex-background-mail-2026-11-16.json) · [Qt fixture test](docs/test-results/codex-owned-fixture-2026-11-06.json) · [Fusion desktop checks](docs/test-results/fusion-desktop-2026-11-04.json)
 
 The real extension path has passed local HTML checks for left/right clicks, wheel, native range slider, curved puzzle-style drag, long press, double click, ordered point selection, HTML5 drag/drop, and release after mid-drag pause. Assertions check page state **and captured pixels**. These are local interaction checks, **not third-party CAPTCHA acceptance**; server risk checks can still require a person.
 
 Desktop non-interference, actual-client native loading and component tests are separate evidence categories. [The validation record](docs/compatibility.md) preserves failures and pending checks.
 
 ## Configuration and removal
+
+Source checkouts include an optional [foreground watchdog](https://github.com/Mint-hfut/AgentMouse/blob/main/scripts/background-watchdog.ps1). Running it without `-DryRun` can change the stacking order and foreground window for monitored apps. Use `-DryRun` to preview what it would do.
 
 Runtime files reside under `%LOCALAPPDATA%\AgentMouse`, with a `-fusion` suffix for Full. Native plugin upgrades reuse the registered managed marketplace while the host caches each plugin version separately. Paths resolve to physical locations for packaged Windows hosts. Browser pairing uses `~/.agentmouse/browser`, with a per-user token and authenticated loopback-only service. Existing settings have backups under the runtime's `backups/`.
 

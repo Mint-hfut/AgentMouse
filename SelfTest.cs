@@ -415,29 +415,36 @@ internal static class SelfTest {
         Assert(traj.Count>=15&&traj[0].P.X==0&&traj[traj.Count-1].P.X==200&&traj[traj.Count-1].P.Y==0,"Humanized trajectory endpoints/density failed");
         Assert(traj.Exists(s=>s.P.X>200),"Humanized trajectory did not include overshoot");
         if(Ocr.Available){
-            using(var sample=new Bitmap(420,120,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
-            using(var g=Graphics.FromImage(sample))
-            using(var font=new Font("Microsoft YaHei UI",26,FontStyle.Regular,GraphicsUnit.Pixel)){
-                g.Clear(Color.White);
-                g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                g.DrawString("QQ邮箱 文件传输助手",font,Brushes.Black,20,35);
-                var exact=Ocr.Recognize(sample,100,200,"文件传输助手");
-                var ocr=Ocr.Recognize(sample,100,200,"QQ邮箱");
-                Assert(exact.matches.Count>=1&&!exact.matches[0].fuzzy&&ocr.matches.Count>=1&&ocr.matches[0].x>=110&&ocr.matches[0].x<=260&&ocr.matches[0].y>=220&&ocr.matches[0].y<=290,"Local Windows OCR failed: exact="+exact.matches.Count+" fuzzy="+ocr.matches.Count);
+            string language=Ocr.RecognitionLanguage;
+            bool simplifiedChinese=language.StartsWith("zh-Hans",StringComparison.OrdinalIgnoreCase)||language.Equals("zh-CN",StringComparison.OrdinalIgnoreCase);
+            bool english=language.StartsWith("en",StringComparison.OrdinalIgnoreCase);
+            if(simplifiedChinese||english){
+                string first=simplifiedChinese?"QQ邮箱":"Inbox";
+                string second=simplifiedChinese?"文件传输助手":"File Transfer";
+                using(var sample=new Bitmap(420,120,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using(var g=Graphics.FromImage(sample))
+                using(var font=new Font(simplifiedChinese?"Microsoft YaHei UI":"Segoe UI",26,FontStyle.Regular,GraphicsUnit.Pixel)){
+                    g.Clear(Color.White);
+                    g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    g.DrawString(first+" "+second,font,Brushes.Black,20,35);
+                    var exact=Ocr.Recognize(sample,100,200,second);
+                    var leading=Ocr.Recognize(sample,100,200,first);
+                    Assert(exact.matches.Count>=1&&!exact.matches[0].fuzzy&&leading.matches.Count>=1&&leading.matches[0].x>=110&&leading.matches[0].x<=260&&leading.matches[0].y>=220&&leading.matches[0].y<=290,"Local Windows OCR failed for "+language+": exact="+exact.matches.Count+" leading="+leading.matches.Count);
+                }
             }
-            // Verify tiled OCR on a large 1400x900 canvas with sparse number cards and single-char Chinese query "第".
+            // Verify tiled OCR with sparse number cards and a single-character query for Simplified Chinese.
             using(var wide=new Bitmap(1400,900,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             using(var g=Graphics.FromImage(wide))
-            using(var font=new Font("Microsoft YaHei UI",28,FontStyle.Bold,GraphicsUnit.Pixel)){
+            using(var font=new Font(simplifiedChinese?"Microsoft YaHei UI":"Segoe UI",28,FontStyle.Bold,GraphicsUnit.Pixel)){
                 g.Clear(Color.White);
                 g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                g.DrawString("第2页",font,Brushes.Black,80,60);
+                if(simplifiedChinese)g.DrawString("第2页",font,Brushes.Black,80,60);
                 g.DrawString("48291",font,Brushes.Black,260,340);
                 g.DrawString("73915",font,Brushes.Black,980,620);
-                var pageHit=Ocr.Recognize(wide,0,0,"第");
+                if(simplifiedChinese)Assert(Ocr.Recognize(wide,0,0,"第").matches.Count>=1,"Tiled OCR missed the Chinese page label");
                 var num1=Ocr.Recognize(wide,0,0,"48291");
                 var num2=Ocr.Recognize(wide,0,0,"73915");
-                Assert(pageHit.matches.Count>=1&&num1.matches.Count>=1&&num2.matches.Count>=1,"Tiled OCR failed on large canvas: page="+pageHit.matches.Count+" num1="+num1.matches.Count+" num2="+num2.matches.Count);
+                Assert(num1.matches.Count>=1&&num2.matches.Count>=1,"Tiled OCR failed for "+language+": num1="+num1.matches.Count+" num2="+num2.matches.Count);
             }
             // Verify 13-14px input-box digit OCR with 3x strip upscaling + homoglyph + caret-merge matching ("456", "888", "456|", "789").
             foreach(var spec in new[]{Tuple.Create("Microsoft YaHei UI",14,"456"),Tuple.Create("Microsoft YaHei UI",14,"888"),Tuple.Create("Microsoft YaHei UI",14,"456|"),Tuple.Create("Segoe UI",13,"456|"),Tuple.Create("Segoe UI",13,"789")}){
@@ -455,7 +462,7 @@ internal static class SelfTest {
                 }
             }
         }
-        Console.WriteLine("PASS visibility, independent Agent coordinates, input tracking, x64 layouts, humanized motion, key combo parser, local Windows OCR ("+Ocr.Available+"), request validation and paused-action rejection; no GUI or input was started");return 0;
+        Console.WriteLine("PASS visibility, independent Agent coordinates, input tracking, x64 layouts, humanized motion, key combo parser, local Windows OCR ("+(Ocr.Available?Ocr.RecognitionLanguage:"unavailable")+"), request validation and paused-action rejection; no GUI or input was started");return 0;
     }
     private static readonly List<object> checks=new List<object>();
     private static int failures;
