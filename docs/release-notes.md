@@ -1,8 +1,12 @@
-# 0.8.0-beta.5
+# 0.8.0
 
-- 将 Core 和 Full 合并成一个 Node.js MCP 服务，去掉 Python 与 uv 运行时，继续调用 Windows 原生控制器。
-- 统一提供 20 个工具，支持后台输入、批处理、本地 OCR 和可选的 UIAutomation 控件标签。
-- Windows 分发合并为一个 x64 ZIP。Chrome 扩展可通过安装引导完成配对。
+AgentMouse 正式版发布：面向 AI Agent 的真后台、零干扰桌面与浏览器自动化 MCP 服务。
+
+- **真后台不抢鼠标、不抢前台、零闪屏**：独立后台虚拟指针与键盘，底层 `win32u` 激活防护覆盖完整进程树与子窗口/弹窗，保持被遮挡的微信/QQ/Electron/Chrome 持续正常渲染；内置事件驱动后台哨兵 + 可选独立兜底脚本 `scripts/background-watchdog.ps1`。
+- **无闪屏后台启动与静默托盘恢复**：`pointer_app` 支持后台启动 QQ、VSCode、pdfcraft、Chrome 等桌面程序，以及从系统托盘静默恢复微信等隐藏窗口。
+- **20 个统一 MCP 工具**：提供 `pointer_batch`（1–30 步单次连招）、`pointer_read_text` / `pointer_scroll_find` / `pointer_wait`（零图像 Token 本地 Windows OCR）、`pointer_observe(useUiTree=true)` 可选控件编号、`pointer_multi_select` / `pointer_multi_edit` 以及局部像素 Diff + OCR 自动核验。
+- **5 秒引导安装 Chrome 后台扩展**：新增 `install-chrome-extension.cmd` 与 `node agentmouse.mjs browser-install`，一键复制目录、打开 `chrome://extensions` 并实时检测连入，解锁非当前激活标签页与最小化 Chrome 窗口的后台操控。
+- **单一轻量化 Windows x64 安装包**：统一为纯 Node.js MCP + 原生控制器（`AgentMouse-0.8.0-windows-x64.zip` + SHA-256 校验），零 Python / `uv` 依赖。
 
 # 0.8.0-beta.4
 

@@ -18,6 +18,7 @@ try {
     tar.exe -xzf $archive.FullName -C $stagingDir
     if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed.' }
     $version = (Get-Content -LiteralPath (Join-Path $projectDir 'package.json') -Raw | ConvertFrom-Json).version
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipPath = Join-Path $releaseDir "AgentMouse-$version-windows-x64.zip"
     if (Test-Path -LiteralPath $zipPath) { throw "Release already exists: $zipPath" }
