@@ -31,6 +31,7 @@ try {
   assert.equal(installedPlugin('codex', { installed: [] }), undefined);
   await assert.rejects(installPlugins({ ...options, run: () => { throw new Error('fixture install failed'); } }), /No MCP-only success/);
   await assert.rejects(installPlugins({ ...options, agents: ['codex'], run: (_exe, args) => args.includes('list') ? '{"installed":[{"name":"agentmouse","enabled":false,"installed":true}]}' : '{}' }), /not reported installed/);
+  await assert.rejects(installPlugins({ ...options, agents: ['codex'], run: (_exe, args) => args.includes('list') ? '{"installed":[{"name":"agentmouse","version":"0.8.0-beta.4","enabled":true,"installed":true}]}' : '{}' }), /requested plugin version/);
   let firstAdd = true; const upgradeCalls = [];
   await installPlugins({ ...options, agents: ['codex'], run: (exe, args, settings) => {
     upgradeCalls.push(args);

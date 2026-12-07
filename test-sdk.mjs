@@ -18,7 +18,7 @@ try {
   await client.connect(transport);
   assert.equal(client.getServerVersion().name, 'agentmouse');
   const catalogue = await client.listTools();
-  assert.equal(catalogue.tools.length, 15);
+  assert.equal(catalogue.tools.length, 20);
   assert.ok(!catalogue.tools.some(tool => tool.name === 'pointer_select_window'));
   checks.push('official SDK initialization and tools/list');
   if (process.argv.includes('--open')) {

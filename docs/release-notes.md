@@ -1,3 +1,9 @@
+# 0.8.0-beta.5
+
+- 将 Core 和 Full 合并成一个 Node.js MCP 服务，去掉 Python 与 uv 运行时，继续调用 Windows 原生控制器。
+- 统一提供 20 个工具，支持后台输入、批处理、本地 OCR 和可选的 UIAutomation 控件标签。
+- Windows 分发合并为一个 x64 ZIP。Chrome 扩展可通过安装引导完成配对。
+
 # 0.8.0-beta.4
 
 - 增加 Windows 本地 OCR、滚动查找和坐标返回，支持原生窗口的 JPEG、PNG、缩放和区域截图。

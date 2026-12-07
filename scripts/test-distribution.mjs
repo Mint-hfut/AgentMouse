@@ -12,7 +12,7 @@ const temp = await mkdtemp(join(tmpdir(), 'agentmouse-distribution-'));
 try {
   const home = join(temp, '用户 home'), runtime = join(temp, '独立 runtime');
   // The payload must work without node_modules or relative paths from the checkout.
-  const options = [join(payload, 'install.mjs'), '--engine','native', '--agent', native ? 'codex,zcode' : 'all', ...(!native ? ['--mode', 'mcp'] : []), '--home', home, '--install-dir', runtime];
+  const options = [join(payload, 'install.mjs'), '--agent', native ? 'codex,zcode' : 'all', ...(!native ? ['--mode', 'mcp'] : []), '--home', home, '--install-dir', runtime];
   execFileSync(process.execPath, options, { cwd: temp, windowsHide: true });
   const again = execFileSync(process.execPath, options, { cwd: temp, windowsHide: true, encoding: 'utf8' });
   if (native) assert.equal((again.match(/"enabled": true/g) || []).length, 2); else assert.match(again, /"changes": \[\]/);
@@ -25,7 +25,7 @@ try {
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(activeRoot, 'mcp-server.mjs')], cwd: temp, stderr: 'pipe' }));
     assert.equal(client.getServerVersion().name, 'agentmouse');
-    assert.equal((await client.listTools()).tools.length, 15);
+    assert.equal((await client.listTools()).tools.length, 20);
   } finally { await client.close(); }
   console.log(`PASS distribution: ${native ? 'real Codex/ZCode native plugins' : 'five MCP layouts'} in isolated homes, repeat install, relocated runtime doctor, native checks and official MCP SDK`);
 } finally {

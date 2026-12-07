@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, access } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { setupBrowserBridge } from './scripts/browser-setup.mjs';
+import { guidedBrowserInstall, setupBrowserBridge } from './scripts/browser-setup.mjs';
 import { createBrowserBridge } from './bridge-server.mjs';
 import { bridgeRequest, ensureBridge } from './bridge-client.mjs';
 
@@ -18,8 +18,9 @@ try {
   await setupBrowserBridge({ sourceRoot: resolve('.'), home: temp, env });
   assert.equal(JSON.parse(await readFile(join(installed.stateRoot, 'config.json'), 'utf8')).token, config.token);
   const commands = [], png = Buffer.alloc(24);Buffer.from([137,80,78,71,13,10,26,10]).copy(png);png.writeUInt32BE(100,16);png.writeUInt32BE(100,20);
-  bridge = createBrowserBridge({ token: config.token, extensionId: installed.extensionId, checkPermission: async () => ({ armed: true, foregroundWindowId: 'code' }) });
+  bridge = createBrowserBridge({ token: config.token, version: config.version, extensionId: installed.extensionId, checkPermission: async () => ({ armed: true, foregroundWindowId: 'code' }) });
   await new Promise(done => bridge.server.listen(0, '127.0.0.1', done));config.port = bridge.server.address().port;
+  await writeFile(join(installed.stateRoot, 'config.json'), JSON.stringify(config));
   const base = 'http://127.0.0.1:' + config.port;
   await assert.rejects(ensureBridge({ ...config, version: 'old-service-mismatch-test' }), { code: 'upgrade_required' });
   assert.equal((await fetch(base + '/health')).status, 403);
@@ -40,6 +41,10 @@ try {
   })();
   for (let i = 0; i < 50 && !(await bridgeRequest(config, '/health')).connected; i++) await new Promise(done => setTimeout(done, 5));
   assert.equal((await bridgeRequest(config, '/call', { method: 'list_tabs' })).result[0].id, 1);
+  const guided = await guidedBrowserInstall({ sourceRoot: resolve('.'), home: temp, env, openUi: false, log: () => {} });
+  assert.equal(guided.stateRoot, installed.stateRoot);
+  assert.equal(guided.connected, true);
+  assert.equal(guided.tabs, 1);
   const observed = (await bridgeRequest(config, '/call', { method: 'observe', tabId: 1 })).result;
   const clicked = (await bridgeRequest(config, '/call', { method: 'click', tabId: 1, observationId: observed.observationId, x: 20, y: 30 })).result;
   assert.equal(clicked.buttonReleased, true);assert.ok(commands.some(item => item.method === 'Input.dispatchMouseEvent' && item.params.type === 'mousePressed'));

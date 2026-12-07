@@ -17,9 +17,11 @@ const handler = createHandler(async request => {
 let id = 0;
 const ask = (method, params) => handler({ jsonrpc: '2.0', id: ++id, method, params });
 assert.equal((await ask('tools/list')).error.code, -32000);
-assert.equal((await ask('initialize', { protocolVersion: '2025-06-18' })).result.protocolVersion, '2025-06-18');
+const initRes = await ask('initialize', { protocolVersion: '2025-06-18' });
+assert.equal(initRes.result.protocolVersion, '2025-06-18');
+assert.match(initRes.result.instructions, /pointer_batch/);
 assert.equal(await handler({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
-assert.equal((await ask('tools/list')).result.tools.length, 15);
+assert.equal((await ask('tools/list')).result.tools.length, 20);
 assert.equal((await ask('tools/call', { name: 'pointer_click', arguments: { x: 1, y: 2 } })).error.code, -32602);
 assert.equal((await ask('tools/call', { name: 'pointer_move', arguments: { x: 1.5, y: 2 } })).error.code, -32602);
 assert.equal((await ask('tools/call', { name: 'pointer_move', arguments: { x: 1, y: 2, arm: true } })).error.code, -32602);
@@ -35,7 +37,7 @@ assert.equal(image[1].type, 'image');
 assert.equal(image[1].data, 'iVBORw==');
 assert.equal(JSON.parse(image[0].text).screenshot.data, undefined);
 assert.equal((await ask('tools/call', { name: 'pointer_click', arguments: { windowId: '1234', observationId: 'token', x: 1, y: 2 } })).result.isError, true);
-assert.deepEqual(calls[1], { method: 'click', windowId: '1234', observationId: 'token', x: 1, y: 2 });
+assert.deepEqual(calls[1], { method: 'click', windowId: '1234', observationId: 'token', x: 1, y: 2, keepObservation: true });
 await ask('tools/call', { name: 'pointer_observe', arguments: { windowId: '1234', capture: 'window' } });
 assert.deepEqual(calls.at(-1), { method: 'observe', windowId: '1234', capture: 'window' });
 await ask('tools/call', { name: 'pointer_observe', arguments: { windowId: '1234' } });
@@ -87,9 +89,81 @@ function live(method, params) {
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
   });
 }
+// Unified pure-Node tools: pointer_app, pointer_observe(useUiTree=true) + label, pointer_batch, pointer_multi_select, pointer_multi_edit, pointer_type(clear/pressEnter), pointer_wait
+{
+  const unifiedCalls = [];
+  let ocrAttempt = 0;
+  const unified = createHandler(async request => {
+    unifiedCalls.push(request);
+    if (request.method === 'status') return { ok: true, result: { isolatedWindowCapture: true, windowIdentityGuard: true, targetQuarantine: true, postActionFrameGuard: true, backgroundWindowCapture: true, windowMessageGestures: true } };
+    if (request.method === 'launch_app') return { ok: true, result: { launched: true, target: request.target, windowId: '555' } };
+    if (request.method === 'show_window') return { ok: true, result: { restored: true, windowId: request.windowId } };
+    if (request.method === 'list_apps') return { ok: true, result: [{ pid: 42, process: 'Weixin' }] };
+    if (request.method === 'inspect_window') return { ok: true, result: { window: { windowId: '555', pid: 42, bounds: { x: 100, y: 100, width: 800, height: 600 } }, nodes: [{ index: 0, name: 'Search', controlType: 'ControlType.Edit', enabled: true, offscreen: false, bounds: { x: 120, y: 140, width: 200, height: 40 } }, { index: 1, name: 'Send', controlType: 'ControlType.Button', enabled: true, offscreen: false, bounds: { x: 500, y: 500, width: 100, height: 40 } }], truncated: false } };
+    if (request.method === 'observe') return { ok: true, result: { scope: 'window', window: { windowId: '555', pid: 42, bounds: { x: 100, y: 100, width: 800, height: 600 } }, observationId: 'obs-' + unifiedCalls.length, inputAllowed: true, screenshot: { data: 'iVBORw==', mimeType: 'image/jpeg', x: 100, y: 100, captureMethod: 'Windows.Graphics.Capture' } } };
+    if (request.method === 'read_text') {
+      ocrAttempt++;
+      return { ok: true, result: { observationId: 'ocr-1', window: { windowId: '555' }, matches: ocrAttempt >= 2 ? [{ text: 'Ready', x: 220, y: 160 }] : [] } };
+    }
+    return { ok: true, result: { inputDelivered: true, method: request.method } };
+  });
+  await unified({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  const launched = JSON.parse((await unified({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'pointer_app', arguments: { mode: 'launch', target: '微信' } } })).result.content[0].text);
+  assert.equal(launched.launched, true); assert.equal(launched.target, '微信');
+  const shown = JSON.parse((await unified({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'pointer_app', arguments: { mode: 'show', windowId: '555' } } })).result.content[0].text);
+  assert.equal(shown.restored, true);
+  const obsResp = await unified({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'pointer_observe', arguments: { windowId: '555', useUiTree: true, format: 'jpeg' } } });
+  const obsMeta = JSON.parse(obsResp.result.content[0].text);
+  assert.equal(obsMeta.controls.providerSucceeded, true);
+  assert.equal(obsMeta.controls.elements.length, 2);
+  assert.deepEqual(obsMeta.controls.elements[0].center, { x: 220, y: 160 });
+  // Click by label
+  const clickLabel = await unified({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'pointer_click', arguments: { windowId: '555', observationId: obsMeta.observationId, label: 1 } } });
+  assert.equal(clickLabel.result.isError, undefined);
+  assert.deepEqual(unifiedCalls.at(-1), { method: 'click', windowId: '555', observationId: obsMeta.observationId, x: 550, y: 520, keepObservation: true });
+  // Type with observationId + label + clear + pressEnter
+  const beforeType = unifiedCalls.length;
+  const typed = await unified({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'pointer_type', arguments: { windowId: '555', observationId: obsMeta.observationId, label: 0, text: '你好', clear: true, pressEnter: true } } });
+  assert.equal(typed.result.isError, undefined);
+  assert.deepEqual(unifiedCalls.slice(beforeType).map(c => c.method), ['click', 'key', 'type', 'key']);
+  // Batch with label click + type + scroll + wait + screenshotAfter
+  const batchResp = await unified({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'pointer_batch', arguments: { windowId: '555', observationId: obsMeta.observationId, screenshotAfter: true, steps: [{ action: 'click', label: 0 }, { action: 'type', text: 'QQ邮箱', clear: true, pressEnter: true }, { action: 'scroll', label: 1, direction: 'down', wheelTimes: 2 }, { action: 'wait', ms: 10 }] } } });
+  assert.equal(batchResp.result.isError, undefined);
+  assert.equal(batchResp.result.content[1].type, 'image');
+  const batchSummary = JSON.parse(batchResp.result.content[0].text);
+  assert.equal(batchSummary.completed, 4);
+  // MultiSelect & MultiEdit
+  const ms = JSON.parse((await unified({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'pointer_multi_select', arguments: { windowId: '555', observationId: batchSummary.observationId, points: [{ x: 150, y: 150 }, { x: 150, y: 200 }] } } })).result.content[0].text);
+  assert.equal(ms.selected, 2);
+  const me = JSON.parse((await unified({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'pointer_multi_edit', arguments: { windowId: '555', observationId: batchSummary.observationId, edits: [{ x: 220, y: 160, text: 'abc', clear: true, pressEnter: true }] } } })).result.content[0].text);
+  assert.equal(me.edited, 1);
+  // Compound input requires an observation from the same window, even for keyboard-only steps.
+  const unifiedTool = (name, args) => unified({ jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name, arguments: args } });
+  const beforeRejected = unifiedCalls.length;
+  const staleBatch = await unifiedTool('pointer_batch', { windowId: '555', observationId: 'unknown', steps: [{ action: 'key', key: 'Enter' }] });
+  assert.equal(JSON.parse(staleBatch.result.content[0].text).code, 'stale_observation');
+  const invalidText = await unifiedTool('pointer_type', { windowId: '555', text: '', clear: true });
+  assert.equal(invalidText.error.code, -32602);
+  const unobservedBrowserPoint = await unifiedTool('pointer_type', { windowId: 'browser:2', text: 'text', x: 10, y: 20 });
+  assert.equal(unobservedBrowserPoint.error.code, -32602);
+  assert.equal(unifiedCalls.length, beforeRejected);
+
+  const targetedType = await unifiedTool('pointer_type', { windowId: '555', text: 'text', x: 125, y: 150, clear: true, pressEnter: true });
+  assert.equal(targetedType.result.isError, undefined);
+  assert.deepEqual(unifiedCalls.slice(beforeRejected).map(({method, x, y}) => [method, x, y]), [['key', 125, 150], ['type', 125, 150], ['key', 125, 150]]);
+  const partialBatch = await unifiedTool('pointer_batch', { windowId: '555', observationId: batchSummary.observationId, steps: [{ action: 'click', x: 125, y: 150, verify: true }, { action: 'click', x: 125 }] });
+  const partial = JSON.parse(partialBatch.result.content[0].text);
+  assert.equal(partial.failedStep, 1);
+  assert.equal(partial.completedSteps.length, 1);
+  assert.equal(unifiedCalls.at(-1).verify, true);
+  // Wait (OCR text_visible polling)
+  const waited = JSON.parse((await unified({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'pointer_wait', arguments: { windowId: '555', text: 'Ready', condition: 'text_visible', pollMs: 150, timeoutMs: 2000 } } })).result.content[0].text);
+  assert.equal(waited.matched, true); assert.equal(waited.polls, 2);
+}
+
 try {
   assert.equal((await live('initialize', { protocolVersion: '2025-06-18' })).result.serverInfo.name, 'agentmouse');
-  assert.equal((await live('tools/list')).result.tools.length, 15);
+  assert.equal((await live('tools/list')).result.tools.length, 20);
   if (process.argv.includes('--live')) {
     const status = await live('tools/call', { name: 'pointer_status' });
     assert.equal(status.result.isError, undefined);

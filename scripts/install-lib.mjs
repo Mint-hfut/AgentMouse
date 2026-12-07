@@ -104,25 +104,24 @@ async function destinationPath(path) {
   try { const info = await lstat(path); return info.isSymbolicLink() ? await realpath(path) : path; }
   catch (error) { if (error.code === 'ENOENT') return path; throw error; }
 }
-export async function copyRuntime(sourceRoot, runtimeRoot, { engine = 'native' } = {}) {
-  const files = ['LICENSE', 'package.json', 'mcp-server.mjs', 'agentmouse.mjs', 'browser-router.mjs', 'bridge-client.mjs', 'browser-pointer.mjs', 'bridge-server.mjs', 'scripts/browser-setup.mjs', 'scripts/bridge-daemon.mjs', 'plugin.json', 'mcp.json', '.mcp.json', 'scripts/build-native.mjs'];
+export async function copyRuntime(sourceRoot, runtimeRoot) {
+  const files = ['LICENSE', 'package.json', 'mcp-server.mjs', 'agentmouse.mjs', 'browser-router.mjs', 'bridge-client.mjs', 'browser-pointer.mjs', 'bridge-server.mjs', 'scripts/browser-setup.mjs', 'scripts/bridge-daemon.mjs', 'scripts/background-watchdog.ps1', 'install-chrome-extension.cmd', 'plugin.json', 'mcp.json', '.mcp.json', 'scripts/build-native.mjs'];
   for (const folder of ['skills', 'commands', 'assets', 'adapters', 'browser-extension', '.claude-plugin', '.codex-plugin', '.zcode-plugin']) for (const file of await filesUnder(join(sourceRoot, folder))) files.push(join(folder, file));
   files.push('dist/AgentMouse.exe', 'dist/AgentMouse.Cli.exe',...(await import('./build-guard.mjs')).guardFiles(sourceRoot),'scripts/build-guard.mjs','THIRD_PARTY_NOTICES.md','licenses/MinHook.LICENSE.txt');
   for (const file of files) {
     const bytes = await readFile(join(sourceRoot, file)); const target = join(runtimeRoot, file);
     if (!(await optionalRead(target))?.equals(bytes)) await atomicWrite(target, bytes);
   }
-  if (engine === 'native') for (const file of ['mcp.json','.mcp.json','adapters/codex/mcp.json']) {
+  for (const file of ['mcp.json','.mcp.json','adapters/codex/mcp.json']) {
     const path=join(runtimeRoot,file),config=JSON.parse(await readFile(path,'utf8'));
     config.mcpServers.agentmouse.args=config.mcpServers.agentmouse.args.map(value=>value.replace(/fusion-entry\.mjs$/,'mcp-server.mjs'));
     await atomicWrite(path,JSON.stringify(config,null,2));
   }
-  if (engine === 'fusion') await (await import('./fusion-setup.mjs')).copyFusionRuntime(sourceRoot, runtimeRoot);
 }
-export async function installAgents({ agents, sourceRoot, runtimeRoot, home = homedir(), profile = 'web', dryRun = false, env = process.env, beforeWrite, engine = 'native' } = {}) {
+export async function installAgents({ agents, sourceRoot, runtimeRoot, home = homedir(), profile = 'web', dryRun = false, env = process.env, beforeWrite } = {}) {
   const names = normalizeAgents(Array.isArray(agents) ? agents.join(',') : agents);
   sourceRoot = resolve(sourceRoot); runtimeRoot = resolve(runtimeRoot); home = resolve(home);
-  const server = { command: process.execPath, args: [join(runtimeRoot, engine === 'fusion' ? 'fusion-entry.mjs' : 'mcp-server.mjs')] };
+  const server = { command: process.execPath, args: [join(runtimeRoot, 'mcp-server.mjs')] };
   const changes = [];
   async function stage(path, bytes) {
     path = await destinationPath(path); const before = await optionalRead(path); const after = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
@@ -143,7 +142,7 @@ export async function installAgents({ agents, sourceRoot, runtimeRoot, home = ho
   }
   const summary = { agents: names, runtimeRoot, dryRun, changes: changes.map(item => ({ path: item.path, backup: item.before !== null })) };
   if (dryRun) return summary;
-  await copyRuntime(sourceRoot, runtimeRoot, { engine });
+  await copyRuntime(sourceRoot, runtimeRoot);
   const backupRoot = join(runtimeRoot, 'backups', new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8));
   const applied = [], backups = [];
   try {

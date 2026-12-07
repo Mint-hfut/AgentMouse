@@ -23,9 +23,8 @@ for (const agent of ['codex', 'zcode']) {
   try {
     await client.connect(new StdioClientTransport({ command: config.command, args, cwd: root, stderr: 'pipe' }));
     const tools = (await client.listTools()).tools;
-    const fused = args.some(arg => arg.endsWith("fusion-entry.mjs"));
-    assert.equal(tools.length, fused ? 28 : 15); assert.equal(client.getServerVersion().version, plugin.version);
-    if (!fused) assert.deepEqual(tools.find(tool => tool.name === 'pointer_observe').inputSchema.properties.capture.enum, ['desktop', 'window']);
+    assert.equal(tools.length, 20); assert.equal(client.getServerVersion().version, plugin.version);
+    assert.deepEqual(tools.find(tool => tool.name === 'pointer_observe').inputSchema.properties.capture.enum, ['desktop', 'window']);
     const status = await client.callTool({ name: 'pointer_status', arguments: {} });
     const value = JSON.parse(status.content.find(item => item.type === 'text').text);
     if (status.isError) assert.equal(value.code, 'not_running'); else assert.equal(value.scope, 'desktop');

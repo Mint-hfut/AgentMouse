@@ -42,8 +42,15 @@ export function hostConfig(host, pluginRoot = root, executable = process.execPat
 
 export async function run(args) {
   const [command, host] = args;
-  if (command === 'browser-setup') {
+  if (command === 'browser-setup' || command === 'browser-install') {
     if (!existsSync(join(root, 'dist/AgentMouse.Cli.exe'))) (await import('./scripts/build-native.mjs')).buildNative(root);
+    if (command === 'browser-install') {
+      const browserFlag = args.includes('--edge') ? 'edge' : args.includes('--chrome') ? 'chrome' : args.includes('--no-open') ? 'none' : 'auto';
+      const waitSeconds = args.includes('--no-wait') ? 0 : 90;
+      const result = await (await import('./scripts/browser-setup.mjs')).guidedBrowserInstall({ sourceRoot: root, browser: browserFlag, openUi: !args.includes('--no-open'), waitSeconds, log: args.includes('--json') ? console.error : console.log });
+      if (args.includes('--json')) process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      return 0;
+    }
     const result = await (await import('./scripts/browser-setup.mjs')).setupBrowserBridge({ sourceRoot: root });
     process.stdout.write(JSON.stringify(result, null, 2) + '\n'); return 0;
   }
@@ -63,7 +70,7 @@ export async function run(args) {
     return supported && !missing.length ? 0 : 1;
   }
   const method = { start: 'open', status: 'status', stop: 'pause' }[command];
-  if (!method) { process.stderr.write('Usage: node agentmouse.mjs start|status|stop|doctor|browser-setup|browser-status|browser-stop|config <host>|prepare dsh|workbuddy <new-directory>\n'); return 2; }
+  if (!method) { process.stderr.write('Usage: node agentmouse.mjs start|status|stop|doctor|browser-install|browser-setup|browser-status|browser-stop|config <host>|prepare dsh|workbuddy <new-directory>\n'); return 2; }
   const response = await (await import('./browser-router.mjs')).browserRouter(callApp)({ method });
   if (command === 'stop' && response.error?.code === 'not_running') { process.stdout.write('{"ok":true,"alreadyStopped":true}\n'); return 0; }
   process.stdout.write(`${JSON.stringify(response)}\n`);

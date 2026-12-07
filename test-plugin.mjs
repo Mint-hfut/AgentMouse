@@ -62,15 +62,6 @@ await lifecycle(false,false,false,true);
 // Verify the distributed CLI/server resolve their own root after relocation, including spaces and Unicode.
 const temp=await mkdtemp(join(tmpdir(),'computer-use plugin '));
 try{
-  const workerSource=await readFile(new URL('./fusion-worker.mjs',import.meta.url),'utf8');await writeFile(join(temp,'fusion-worker.mjs'),workerSource);
-  await writeFile(join(temp,'browser-router.mjs'),'export const browserRouter=call=>call;\n');
-  await writeFile(join(temp,'mcp-server.mjs'),"import {appendFile} from 'node:fs/promises';export async function callApp(request){await appendFile(new URL('./calls.jsonl',import.meta.url),request.method+'\\n');if(request.method==='open'){process.stderr.write('entered-open\\n');await new Promise(done=>setTimeout(done,150));}return {ok:true,result:{}};}\n");
-  await new Promise((done,fail)=>{
-    const child=spawn(process.execPath,[join(temp,'fusion-worker.mjs')],{windowsHide:true,stdio:['pipe','pipe','pipe']});const timer=setTimeout(()=>{child.kill();fail(new Error('Fusion EOF fixture timed out'));},5000);
-    child.stderr.once('data',()=>child.stdin.end());child.stdout.resume();child.once('error',fail);child.once('exit',code=>{clearTimeout(timer);code===0?done():fail(new Error('Fusion EOF fixture failed'));});
-    child.stdin.write(JSON.stringify({id:1,method:'open',allowInput:true})+'\n');
-  });
-  assert.deepEqual((await readFile(join(temp,'calls.jsonl'),'utf8')).trim().split('\n'),['open','pause','pause']);
   const destination=join(temp,'共享插件');
   for(const file of ['mcp-server.mjs','agentmouse.mjs'])await cp(resolve(file),join(destination,file),{recursive:true});
   const run=await new Promise((resolve,reject)=>{

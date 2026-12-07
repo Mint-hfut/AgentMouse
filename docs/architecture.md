@@ -1,46 +1,26 @@
-# Modules and editions
+# AgentMouse 架构
 
-Codex 已通过安装后的 Full 插件完成一次后台恢复与首封邮件读取。最新构建的后续复测因应用退出登录停在登录页，具体版本和范围分别记录。[验收记录](test-results/codex-background-mail-2026-11-06.json)
-
-AgentMouse Core 是可独立运行、构建、安装和测试的产品。AgentMouse Full 在 Core 的稳定输入接口上加适配层，不修改 Core 的鼠标实现。
+Node.js MCP 服务提供窗口观察、OCR、控件标签与批量动作。桌面应用通过命名管道连接 Windows 原生控制器，浏览器标签页通过本机 Browser Bridge 和已配对的 Chrome 扩展操作。
 
 ```mermaid
 flowchart LR
-    A[AI Agent] --> C[Core MCP: Node.js]
-    A --> F[Full MCP: fusion adapter]
-    F --> W[Windows-MCP: controls and system tools]
-    F --> B[AgentMouse worker: Node.js]
-    B --> E[AgentMouse input and capture engine]
-    C --> E
-    E --> N[Native C# controller / WGC]
-    E --> P[Browser Bridge]
+    A[AI Agent] --> M[Node.js MCP]
+    M --> N[Windows native controller]
+    M --> B[Browser Bridge]
+    N --> W[Windows desktop apps]
+    B --> C[Paired Chrome tabs]
 ```
 
-| 模块 | 位置 | 责任与边界 |
+| 模块 | 位置 | 责任 |
 |---|---|---|
-| AgentMouse 原生引擎 | `Core.cs`, `ActivationGuard.cs`, `native/`, `Native.cs`, `WindowCapture.cs`, `DesktopInventory.cs`, `Ui.cs`, `Transport.cs` | 独立指针、真实窗口采集、原生输入保护、身份/旧帧/前台保护、启用与暂停 |
-| Core MCP / 浏览器引擎 | `mcp-server.mjs`, `browser-*.mjs`, `bridge-*.mjs`, `browser-extension/` | 原生 11 工具、观察编号、浏览器页面输入/截图；不导入融合层 |
-| Full 适配层 | `fusion-entry.mjs`, `fusion-worker.mjs`, `fusion/*.py` | MCP 工具组合、窗口局部标签与坐标映射、调用 Core、隔离控件查询、生命周期与取消；不自行注入系统鼠标 |
-| 上游 Windows-MCP | `vendor/windows-mcp/` | 复用其控件树及系统工具；保留 MIT 许可和原始源码；不启动其物理输入控制器 |
-| 分发与安装 | `scripts/install-lib.mjs`, `install-plugins.mjs`, `fusion-setup.mjs`, `build-release.ps1` | Core 只复制公共模块；Full 按需添加适配层及打包运行时 |
-| Python 打包器 | `scripts/build-python-runtime.mjs` | 仅构建时需要 Python/uv；发布的 Full 已有隔离、可迁移的 Python 和锁定依赖 |
+| Node.js MCP | `mcp-server.mjs` | 输入校验、观察编号、控件标签、批处理和暂停 |
+| Windows 原生控制器 | `Core.cs`、`DesktopInventory.cs`、`WindowCapture.cs`、`Ocr.cs`、`native/` | 后台指针与键盘、目标与前台保护、窗口采集、OCR、UI Automation |
+| Browser Bridge | `browser-*.mjs`、`bridge-*.mjs`、`browser-extension/` | 已配对标签页的截图和输入 |
+| 安装与打包 | `install.mjs`、`scripts/install-lib.mjs`、`scripts/install-plugins.mjs`、`scripts/build-release.ps1` | 安装同一个 MCP 服务并打包为一个 Windows x64 ZIP |
 
-## 分发边界
+当前版本使用 .NET Framework 和 Windows 原生保护库。历史 Full 插件的邮件验收仍可查阅。[兼容性与实测记录](compatibility.md) · [历史验收](test-results/codex-background-mail-2026-11-06.json)
 
-- **Core ZIP** 包含 11 个工具、C# 控制器、原生保护库、Node 和浏览器模块。
-- **Full ZIP**：Core + Full 适配层 + Windows-MCP + 自带 Python。26 个工具名，其中共享键盘/批量输入兼容接口明确返回不支持。
-- 两版默认加载各自引擎。安装器通过包内 `agentmouseEdition` 识别版本，不依赖用户猜参数。
-- 两版使用同一插件标识，切换版本是更新同一插件；不会让两个鼠标服务同时争用输入。客户端刷新后生效。
-- Core 能单独构建：`scripts/build-release.ps1 -Edition Core`，无需 Python/uv。构建 Full 才需要打包工具链。
-- Full 安装会把 Python 运行时复制到用户自己的 AgentMouse 目录；安装后的服务不依赖解压目录、系统 Python、uv 或 Python 环境变量。
-
-## 我们的工作与上游贡献
-
-AgentMouse Core、后台浏览器通道、目标与观察保护、跨智能体安装器、插件与技能由本项目实现。Full 的接口融合、局部标签绑定、自带运行时与独立双包由本项目实现。Windows-MCP 提供其系统工具与 UIAutomation 树能力。上游源码按原许可证保留，并在 GitHub 语言统计中标为 vendored，不计入本项目的自有代码语言占比。
-
-完整验证范围见 [compatibility.md](compatibility.md)，Full 用法见 [fusion.md](fusion.md)。真实第三方 CAPTCHA、独立键盘和从未呈现到前台的冷渲染器仍待验收。
-
-原生截图由同目录 CLI 的短生命周期进程执行；PNG 返回前关闭捕获资源。父控制器只保留图像散列和观察信息，不保留 GPU 捕获帧。暂停/超时直接结束自己启动的截图进程。Core 与 Full 共用同一实现，无需额外运行时或包内可执行文件。
+原生截图在隔离的 CLI 进程中执行。暂停或超时可以结束采集进程，控制器保留图像散列和观察信息。
 
 `Ui.cs` 仅提供右下角迷你状态窗和手动终止入口。Agent 坐标保持在引擎中，`pointer.visible=false`，`overlayBounds=null`。手动终止或关闭窗口先取消输入，再通过现有传输层退出流程释放按键并结束控制进程。MCP 暂停保留已暂停的控制器供后续授权任务使用。
 # 前台、键盘焦点和层级诊断

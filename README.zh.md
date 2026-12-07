@@ -1,167 +1,155 @@
 # AgentMouse
 
-**让 AI 在 Windows 后台操作，你的鼠标照常使用。**
+[English](README.md)
 
-[English](README.md) · [安装](#一键安装到智能体) · [下载](https://github.com/Mint-hfut/AgentMouse/releases)
+**AgentMouse** 是面向 AI Agent（ZCode、Codex、Claude Code、WorkBuddy、DSH）的 **真后台零干扰电脑操作 MCP 服务**。
 
-你可以继续编辑文档，同时让 Agent 在同一台 Windows 电脑上点击、滚动或填写另一个受支持的应用。AgentMouse 为 Agent 提供独立、不可见的指针，并把输入发给指定的窗口或 Chrome 标签页。
+**让 AI 在 Windows 后台操作，你的鼠标照常使用。** 前台式 Computer Use 共用桌面的系统指针和输入焦点。AgentMouse 使用独立、不可见的 Agent 指针，读取指定窗口或标签页的画面，并把输入发给该目标。你可以继续使用自己的前台窗口。[兼容性与实测记录](docs/compatibility.md)
 
-## 与常见前台式 Computer Use 的区别
+---
 
-| 对比项 | 同一桌面上的前台式 Computer Use | AgentMouse |
-|---|---|---|
-| 鼠标和键盘 | 移动系统指针，在当前获得焦点的窗口打字 | 使用独立的 Agent 指针，向指定窗口或标签页发送输入 |
-| Agent 看到的画面 | 读取桌面可见画面，目标被盖住时会看到遮挡它的窗口 | 直接采集指定窗口或标签页，受支持的目标被遮挡时仍可读取 |
-| 用户同时能做什么 | 和 Agent 共用桌面的鼠标与键盘输入通道 | 继续在自己的前台窗口中使用鼠标和键盘 |
+## 核心特性
 
-Windows 的 `SendInput` 等接口使用系统鼠标和键盘输入流。AgentMouse 通过窗口消息操作受支持的桌面应用，通过 Chrome 调试接口操作已配对的标签页，并沿用现有浏览器资料。Codex 邮箱验收记录了后台操作过程中前台窗口和键盘焦点保持不变。[Windows 输入接口](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) · [Codex 邮箱验收](docs/test-results/codex-background-mail-2026-11-16.json) · [兼容性与实测记录](docs/compatibility.md)
+- **单一统一纯 Node MCP（20 个工具，零 Python 依赖）**
+  不再区分 Core / Full 或安装 Python / `uv`；直接以 `Node.js 18+` 驱动 Windows 原生后台控制器与 Chrome 扩展桥接。
+- **真正零干扰、零闪屏后台操控**
+  - **底层 `win32u` 激活防护（`ActivationGuard`）**：拦截 `NtUserSetForegroundWindow`、`NtUserSetWindowPos`、`NtUserShowWindow` 等系统调用，覆盖完整进程树与弹窗子窗口，防止 Qt/Electron/Chromium 程序自行抢前台，并让被遮挡的微信内置浏览器 / Chromium 页面在后台持续正常渲染。
+  - **无闪屏后台启动 & 托盘还原（`pointer_app`）**：支持 `mode="launch"` / `mode="show"`，后台拉起 QQ、VSCode、pdfcraft、Chrome 或从系统托盘静默恢复微信，不抢前台、不闪屏。
+  - **内置事件驱动后台哨兵 + 可选独立兜底脚本**：内置 `SetWinEventHook` 哨兵实时监测意外抢前台子窗口并瞬时压回 `HWND_BOTTOM`（尊重用户真实点击 / `Alt+Tab` 切窗），同时提供 [scripts/background-watchdog.ps1](scripts/background-watchdog.ps1) 作为可选进程外保险。
+- **高吞吐、低 Token 执行**
+  - **`pointer_batch` 多步连招**：1 次工具调用连续执行 1–30 步点击、拖拽、滚动、输入、快捷键与等待，仅在末尾返回 1 张验证图。
+  - **本地零 Token OCR**：`pointer_read_text`、`pointer_scroll_find`、`pointer_wait(text=...)` 直接调用 Windows 本地 OCR 返回精确屏幕坐标与可用 `observationId`，省去 ~95% 图像 Token。
+  - **局部像素 Diff + OCR 自动验证**：`pointer_click` / `pointer_scroll` / `pointer_type` / `pointer_key` 默认开启快速局部变化核验，实时识别“焦点未落入输入框”等假成功情况。
+  - **可选 UI 控件编号定位**：`pointer_observe(useUiTree=true)` 为标准桌面应用附加只读 UIA 控件编号 `label`，支持直接按 `label` 点击与批量填表。
+- **Chrome 后台扩展桥接（`browser:<tabId>`）**
+  通过内置 Manifest V3 扩展直连 Chrome Debugger，支持**后台操作非当前激活标签页、甚至已最小化的 Chrome 窗口**，完全不切换你正在浏览的标签页。
 
-右下角的迷你状态窗显示 Agent 是否可以发送输入。点击 **终止** 即可取消操作、释放按键并关闭控制器。
+---
 
-AgentMouse 通过 MCP 和 Agent Skills 接入 **Claude Code、Codex、ZCode、WorkBuddy、DSH**。当前 `main` 源码版本为 `0.8.0-beta.4`，Windows 安装包见 [Releases](https://github.com/Mint-hfut/AgentMouse/releases)。
+## 环境要求
 
-[代码签名政策](docs/code-signing-policy.md) · [隐私说明](docs/privacy-policy.md)。当前发行文件尚未签名。
+- **操作系统**：Windows 10 1903+ / Windows 11（x64）
+- **运行时**：Node.js **18+ x64**（Windows 自带 .NET Framework，**无需安装 Python 或 `uv`**）
 
-## 两个独立版本
+---
 
-| 版本 | 内容 | Python / Windows-MCP | MCP |
-|---|---|---|---|
-| **AgentMouse Core** | 后台指针、截图、本地文字识别、输入与窗口保护 | 不包含，也不需要 | `pointer_*` |
-| **AgentMouse Full** | Core + Windows-MCP 系统工具、目标控件与融合适配层 | Full 发行 ZIP 自带 Python 和依赖 | `App`、`FindText`、`Batch`、`Snapshot` 等 |
+## 快速安装
 
-Core 可单独运行和构建，Full 通过适配层复用 Core。[模块设计与上游贡献](docs/architecture.md)
+### 1. 安装到 AI Agent（ZCode / Codex / Claude Code / WorkBuddy / DSH）
 
-## Windows-MCP 融合模式
+**方式 A：发行版 ZIP（推荐）**
+从 [Releases](https://github.com/Mint-hfut/AgentMouse/releases) 下载已发布的版本，解压后双击 **`install.cmd`**。如需使用 `0.8.0-beta.5` 的统一 Node MCP，请按下方步骤从当前源码构建。
 
-- `App` 可查找正在运行的应用，在后台启动受支持的应用，也可恢复受支持的最小化或托盘窗口。启动或恢复后，通过 `Snapshot` 或 `FindText` 重新观察目标。
-- `FindText` 使用 Windows 已安装的 OCR 语言识别原生窗口中的文字，直接返回文字、屏幕坐标和观察编号，无需传回截图。传入 `scroll_loc` 可在滚动列表中查找。
-- `Batch` 可对同一目标连续执行最多 30 步操作，包括点击、移动、拖动、滚动、打字、快捷键和等待。设置 `screenshot_after=True` 可获取最后一张截图和新的观察编号。继续操作前请核对应用状态。
-- `Type` 和 `Shortcut` 可向指定原生窗口或已连接的浏览器标签页发送文字和快捷键。原生文字输入验证同时检查局部图像变化与 OCR 匹配结果。
-
-[当前工具用法](skills/agentmouse/SKILL.md) · [融合模式配置](docs/fusion.md)
-
-## 一键安装到智能体
-
-需要 Windows x64、**Node.js 18+ x64（含 npm）** 和 .NET Framework。原生被遮挡窗口采集要求 Windows 10 1903+。
-
-从 [Releases](https://github.com/Mint-hfut/AgentMouse/releases) 下载 Core 或 Full 的 ZIP，解压后双击 **`install.cmd`**，选择要接入的智能体。如需从 `main` 安装，在 PowerShell 中运行以下命令。
-
+**方式 B：源码一键安装**
 ```powershell
-git clone https://github.com/Mint-hfut/AgentMouse.git
-cd AgentMouse
+npm ci --omit=dev --ignore-scripts
 $env:AGENTMOUSE_GCC = ./scripts/get-guard-compiler.ps1
-.\install.cmd
+.\install.cmd --agent zcode,codex
 ```
+支持参数：`--agent claude-code|codex|zcode|workbuddy|dsh|all`、`--mode auto|mcp`、`--chrome-guide`、`--dry-run`。
 
-源码安装使用锁定的 Node 依赖并禁用生命周期脚本。C# 控制器由 Windows 自带的 .NET Framework 编译器构建，原生保护库需要 x64 MinGW 工具链，可用下方脚本下载并校验。完整 ZIP 已包含编译后的程序。从源码开发 Full 时需要 uv，发布的 Full 已包含 Python。Codex 原生插件安装需要 Codex CLI；ZCode 自动查找标准目录或 PATH 中的客户端插件 CLI。
+安装完成后重启或刷新对应 Agent 即可生效。
 
+---
+
+### 2. 一键引导安装 Chrome 后台扩展（可选，强烈推荐用于网页自动化）
+
+> **为什么需要 Chrome 扩展？**
+> 不装扩展也能以 Windows 后台窗口模式操作当前显示的 Chrome 窗口；**装上扩展后**，AI 可以在**不切换你当前正在看的标签页**的情况下，直接后台截图与操控 Chrome 里其他非激活标签页，甚至最小化的 Chrome 窗口。
+
+安装器已自动生成并配对好本地扩展目录（`%USERPROFILE%\.agentmouse\browser\extension`）。只需执行以下任一方式（约 5 秒，一次性完成）：
+
+- **双击根目录下的 [`install-chrome-extension.cmd`](install-chrome-extension.cmd)**
+- 或在终端运行：
+  ```powershell
+  node agentmouse.mjs browser-install
+  # 或 npm run browser:install
+  ```
+- 或在主安装时直接附带 `--chrome-guide` 参数：
+  ```powershell
+  .\install.cmd --agent zcode --chrome-guide
+  ```
+
+引导脚本会自动完成：
+1. 生成/更新本地扩展与随机 Token 配对并启动桥接服务；
+2. **自动将扩展目录路径复制到剪贴板**；
+3. **自动打开 Chrome/Edge 的 `chrome://extensions` 页面**并弹出资源管理器定位目录；
+4. 你只需点右上角 **开发者模式** → 点 **加载已解压的扩展程序** → `Ctrl+V` 粘贴回车选择文件夹，终端会在 1 秒内自动检测到连入并提示成功！
+
+检查扩展连接状态：
 ```powershell
-.\install.cmd --engine fusion --agent codex,zcode
-.\install.cmd --agent all
-.\install.cmd --agent dsh --profile web
-.\install.cmd --agent codex --mode mcp
-.\install.cmd --agent codex --browser none
-```
-
-Codex、ZCode 默认安装**原生插件**，安装器查询其已安装列表确认启用；另外三种目前增加 **MCP＋技能**，不会因此出现插件卡片。`--mode mcp` 明确选择仅 MCP，`--browser none` 跳过浏览器文件准备。
-
-安装后刷新或重启智能体，原生插件名称是 **`agentmouse@agentmouse`**。
-
-### 连接你当前的 Chrome
-
-安装器会准备配对的扩展目录并打印路径，通常为 `~/.agentmouse/browser/extension`。**不会自动修改 Chrome 设置、用户资料或企业策略。**
-
-1. 你在 Chrome 中打开 `chrome://extensions`，自行开启开发者模式，选择“加载已解压的扩展程序”。
-2. 选安装器打印的**生成目录**，不要选仓库里尚未配对的源码目录。
-3. 查看并授予调试权限，用于读取页面画面和执行鼠标手势。正常使用无需开放调试端口、换浏览器资料目录或关闭 GPU。
-4. 授权当前操作任务后，Agent 可通过 Full `pointer_open(allow_input=true)` 或 Core `pointer_open(allowInput=true)` 自行启用。右下角迷你窗显示状态，并提供“终止”按钮。网页任务选择窗口列表里的 **`browser:`** 标签页。
-
-若企业策略阻止加载，应联系管理员，软件不会绕过策略。也可单独运行：
-
-```powershell
-node agentmouse.mjs browser-setup
 node agentmouse.mjs browser-status
-node agentmouse.mjs browser-stop
 ```
 
-控制器目前为中文界面；Chrome 可能显示标准调试提示。当前一次只使用一个配对的浏览器资料和一个控制 Agent。
+---
 
-## Core 输入与采集工具
+## 20 个统一 MCP 工具一览
 
-下表列出 Core 的 MCP 工具。Core 也可将网页输入发送到已配对的 `browser:` 标签页。
+| 分类 | 工具 | 说明 |
+|---|---|---|
+| **生命周期与发现** | `pointer_open` | 启动并授权本地后台控制器（`allowInput=true`） |
+| | `pointer_status` | 查看授权状态、防抢前台能力、哨兵拦截次数与 Chrome 扩展状态 |
+| | `pointer_pause` | 立即暂停输入并释放所有虚拟按键/捕获 |
+| | `pointer_app` | 窗口列表（`list`）、进程/托盘搜索（`find`）、后台还原隐藏窗口（`show`）、无闪屏后台启动（`launch`） |
+| | `pointer_list_windows` | 列出全部原生窗口 + 已连入的 `browser:<tabId>` 标签页 |
+| | `pointer_list_apps` | 按名称/别名（如 `微信`）查找运行中及托盘进程 |
+| | `pointer_inspect_window` | 只读抓取非隔离原生窗口的 UIAutomation 控件树 |
+| **观察与零 Token OCR** | `pointer_observe` | 后台窗口/标签页截图（支持 `jpeg`/`region`/`ocr`/`useUiTree=true` 编号控件） |
+| | `pointer_read_text` | 本地 Windows OCR（零图像 Token，直接返回屏幕坐标与 `observationId`） |
+| | `pointer_scroll_find` | 后台滚动列表 + 本地 OCR 连续查找目标文字（一次调用完成） |
+| | `pointer_wait` | 定时等待 `durationMs`，或轮询等待 OCR 文字出现（`text_visible`）/ UIA 控件就绪 |
+| **后台指针与键盘** | `pointer_click` | 后台单击/双击/三击/长按（左/右/中/侧键，支持 `label`、虚拟修饰键、拟人化、默认 `keepObservation=true` 与 `verify=true`） |
+| | `pointer_move` | 后台悬停/轨迹移动（支持 `path`、`durationMs`、`label`） |
+| | `pointer_drag` | 窗口内后台拖拽（滑块/选区/滚动条，支持 `path` 与 `humanize=true`） |
+| | `pointer_scroll` | 后台纵向/横向滚轮（默认 `keepObservation=true` 与 `verify=true`） |
+| | `pointer_type` | 后台输入中英文/Emoji，可选先点击 `(x,y)`/`label`、`clear=true`、`pressEnter=true`，默认局部 Diff + OCR 核验 |
+| | `pointer_key` | 后台发送单键或组合快捷键序列（`Enter`、`ctrl+a`、`ctrl+Enter` 等） |
+| **高吞吐编排** | `pointer_batch` | 1 次调用连续执行 1–30 步混合操作，可选 `screenshotAfter=true` 仅在末尾返 1 张验证图 |
+| | `pointer_multi_select` | 虚拟 `Ctrl+Click` 连续多选 1–20 个坐标或控件 `label` |
+| | `pointer_multi_edit` | 顺序填写 1–20 个表单字段（支持 `clear` / `pressEnter`） |
 
-| MCP 工具 | 功能 |
-|---|---|
-| `pointer_open` | 打开本地控制器，新实例默认暂停 |
-| `pointer_status` | 查看控制器能力、配对和浏览器连接状态 |
-| `pointer_list_windows` | 窗口身份、可见性、坐标、前后台、层级及浏览器标签页 |
-| `pointer_list_apps` | 按名称查询已运行进程，包括隐藏、托盘中的应用 |
-| `pointer_inspect_window` | 只读获取指定窗口的控件名称、类型及坐标 |
-| `pointer_observe` | 采集桌面、原生窗口或浏览器视口画面。原生截图支持 JPEG、PNG、尺寸限制和区域裁剪。 |
-| `pointer_read_text` | 识别原生窗口文字，返回文字、坐标和观察编号 |
-| `pointer_scroll_find` | 滚动原生窗口并用本地文字识别查找目标 |
-| `pointer_move` | 更新 Agent 坐标，带匹配的观察编号时可在目标上移动或悬停 |
-| `pointer_click` | 支持左键、右键、中键和侧键，最多三击，也可长按或附加虚拟修饰键 |
-| `pointer_drag` | 按下、沿可选 `path` 路径移动、释放，可控制时长 |
-| `pointer_scroll` | 在受支持的原生窗口和浏览器标签页内发送垂直或水平滚轮输入 |
-| `pointer_type` | 向指定窗口或标签页输入 Unicode 文本 |
-| `pointer_key` | 向指定窗口或标签页发送按键和快捷键 |
-| `pointer_pause` | 暂停输入并释放按键和采集资源 |
+完整 Agent 调用规范见 [skills/agentmouse/SKILL.md](skills/agentmouse/SKILL.md)。
 
-没有长期绑定某个目标。每次点击、拖动、滚动都必须明确提供目标 `windowId` 和对应的观察编号；目标不符直接拒绝。有窗口编号时默认采集该窗口的真实画面，不会把遮挡它的前台画面裁剪后当成后台画面。桌面总览之后的动作同样需要明确目标，下一次可重新观察其他窗口。
+---
 
-启动应用前先用 `pointer_list_apps` 检查进程。隐藏、最小化和托盘中的应用可能仍会出现在进程列表中。对受支持的窗口，可先用 Full 的 `App` 恢复，再获取画面。`pointer_inspect_window` 通过 .NET UI Automation 读取应用公开的控件。
+## 可选独立兜底脚本
 
-原生窗口截图在隔离进程中完成。操作回执出现警告或图像没有变化时，请先重新观察目标，确认应用实际状态再决定是否重试。
-
-**以返回的坐标空间为准：** 原生图像用屏幕物理像素；浏览器图像用视口 CSS 像素。两者都返回原点和缩放：
-
-```text
-x = screenshot.x + imageX * screenshot.scaleX
-y = screenshot.y + imageY * screenshot.scaleY
-```
-
-Core 默认在指针操作后消耗观察编号。传入 `keepObservation=true` 可在同一目标复用，期限和次数以返回的 `validForMs` 和 `maxUses` 为准。目标或布局变化时应重新观察。`inputDelivered` 表示输入已送达，实际结果仍需在应用中确认。
-
-### 为什么不直接向后台 Chrome 发系统鼠标消息？
-
-Chrome 在部分鼠标按下处理中会主动置前并激活窗口。普通网页优先使用 Browser Bridge，直接向页面发送鼠标输入。原生路径使用目标 UI 线程的激活保护与虚拟指针查询，按实际能力验证。已通过的内嵌邮箱窗口采用该原生路径。
-
-通用 Windows 消息的兼容性取决于应用。托盘恢复需要可验证的应用自有入口。系统隐藏的窗口和跨应用系统拖放尚未通过验证。
-
-## 测试到了什么程度
-
-`0.8.0-beta.4` 已通过本地 Windows 构建、`npm test`、状态测试和 10 项 Fusion Python 单元测试。额外的原生路由测试被窗口层级保护拦截。首次 GitHub Actions 运行未通过中文 OCR 检查。自测已改为按 Windows 当前选用的 OCR 语言选取样例。[首次 GitHub Actions 记录](https://github.com/Mint-hfut/AgentMouse/actions/runs/47821336586)
-
-2026 年 11 月 16 日，Codex 使用已安装的 `0.7.0-beta.19` Full 插件，在后台恢复微信、打开关联邮箱并读取收件箱首封邮件。恢复和三次点击均保留前台窗口与键盘焦点，Agent 指针保持不可见，用户随后确认两个应用均可手动点击。更早的 beta.17 验证了 Qt 按钮事件和滚动。[Codex 邮箱验收](docs/test-results/codex-background-mail-2026-11-16.json) · [Qt 窗口测试](docs/test-results/codex-owned-fixture-2026-11-06.json) · [融合桌面记录](docs/test-results/fusion-desktop-2026-11-04.json)
-
-真实扩展链路已验证本地组件：左键、右键、滚轮、滑块、带转折路径的拼图式拖动、长按、双击、顺序点选、HTML5 拖放，以及拖动中暂停后释放。断言同时检查**页面状态和截图像素**，不是只看“发送成功”。
-
-这些是**本地交互验证，不是真实验证码服务验收**。真实站点还会检查设备、轨迹和风险信号，可能需要人完成。桌面不抢前台、客户端原生安装和无界面组件测试的证据分别记录在[验证说明](docs/compatibility.md)，失败结果也会保留。
-
-## 配置、备份与卸载
-
-源码仓库包含可选的[前台窗口守护脚本](https://github.com/Mint-hfut/AgentMouse/blob/main/scripts/background-watchdog.ps1)。脚本运行时可能调整受监控应用的窗口顺序和前台焦点。可用 `-DryRun` 预览其行为。
-
-运行目录位于 `%LOCALAPPDATA%\AgentMouse`，融合模式使用 `-fusion` 后缀。原生插件升级复用已注册的自有 marketplace 路径，宿主按插件版本缓存载荷。Windows 打包应用路径会解析为可供其他进程访问的物理路径。浏览器配对目录 `~/.agentmouse/browser` 使用每用户密钥和仅监听本机的认证服务，密钥及私人浏览器资料不进仓库。
-
-安装保留其他配置并备份到运行目录 `backups/`。MCP 模式配置：Claude `~/.claude.json`、Codex `~/.codex/config.toml`、ZCode `~/.zcode/cli/config.json`、WorkBuddy `~/.workbuddy/mcp.json`、DSH `~/.dsh/profiles/<profile>/cordis.patch.yml`。原生升级只迁移 AgentMouse 自己的市场来源；原生命令失败明确报告可能完成的部分，仅 MCP 设置写入支持回滚。
-
-`npm ci --ignore-scripts` 后可用 `--dry-run` 预览；`--home` 用于隔离测试目录，`--install-dir` 指定运行目录。避免同时保留独立 MCP 和原生插件中的同一服务。卸载原生插件用宿主插件管理器；先停止桥接并移除 Chrome 扩展，再删除运行与配对目录。整体恢复备份会撤销备份之后的其他编辑。
-
-## 构建与验证
+AgentMouse 已内置事件驱动的 `SetWinEventHook` 后台哨兵（零轮询开销）。如果你希望在进程外再额外加一层保险，可按需运行：
 
 ```powershell
-npm ci --ignore-scripts
+powershell -ExecutionPolicy Bypass -File .\scripts\background-watchdog.ps1 -KeepProcess ZCode
+```
+
+- 仅当受监视程序在**无用户点击 / `Alt+Tab` / `Win+Tab`** 情况下擅自抢前台时才将其压回 `HWND_BOTTOM` 并恢复原前台窗口；
+- 用户主动切到该程序时会自动放行；加 `-DryRun` 可只观察不干预。
+
+---
+
+## 本地构建与测试
+
+```powershell
+# 编译原生保护库（需 MinGW x64）与 C# 控制器
 $env:AGENTMOUSE_GCC = ./scripts/get-guard-compiler.ps1
 npm run build
+
+# 运行全套 JS / MCP / SDK / 安装器 / 浏览器桥接测试
 npm test
+
+# 运行原生 C# 状态、消息、迷你控制器测试
 npm run test:state
-node scripts/test-clients.mjs
+npm run test:native:failures
+npm run test:ui
 ```
 
-构建与非交互检查不执行桌面输入。`test-clients` 检查已安装 Codex/ZCode 缓存和实际 MCP/SDK 状态链路，不冒充插件管理页视觉验收。CI 在 Node 18/24 跑安装和协议检查，并用固定版本 Chrome for Testing 跑真实扩展无界面组件测试，后者不等同于桌面验收。
+---
 
-`scripts/build-release.ps1` 构建完整 ZIP 与 SHA-256，`scripts/test-release.ps1` 验证解压安装。详见[接入资料](adapters/README.zh.md)和[兼容性记录](docs/compatibility.md)。
+## 架构与文档
 
-[Apache-2.0](LICENSE)。与上述智能体或浏览器产品无隶属关系。
+- 架构设计：[docs/architecture.md](docs/architecture.md)
+- 兼容性说明：[docs/compatibility.md](docs/compatibility.md)
+- 隐私策略：[docs/privacy-policy.md](docs/privacy-policy.md)
+- 第三方声明：[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
+## License
+
+[Apache-2.0](LICENSE)

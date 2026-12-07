@@ -25,7 +25,7 @@ export function installedPlugin(agent, listing) {
   return records.find(item => (item.name || item.plugin?.name) === 'agentmouse' || (item.id || item.pluginId || '').startsWith('agentmouse@'));
 }
 
-export async function installPlugins({ agents, sourceRoot, runtimeRoot, home = homedir(), env = process.env, dryRun = false, clients, run = execFileSync, engine = 'native' } = {}) {
+export async function installPlugins({ agents, sourceRoot, runtimeRoot, home = homedir(), env = process.env, dryRun = false, clients, run = execFileSync } = {}) {
   const names = agents.filter(name => ['codex', 'zcode'].includes(name));
   if (!names.length) return [];
   // Resolve every selected client before installing either one; never silently downgrade to MCP-only.
@@ -34,10 +34,9 @@ export async function installPlugins({ agents, sourceRoot, runtimeRoot, home = h
   const results = names.map(agent => ({ agent, mode: 'plugin', plugin: 'agentmouse@agentmouse', marketplace: runtimeRoot, dryRun }));
   if (dryRun) return results;
   const pluginRoot = join(runtimeRoot, 'plugin');
-  await copyRuntime(sourceRoot, pluginRoot, { engine });
-  if (engine === 'fusion') await (await import('./fusion-setup.mjs')).configureFusion(pluginRoot);
+  await copyRuntime(sourceRoot, pluginRoot);
   const version = JSON.parse(await readFile(join(sourceRoot, 'plugin.json'), 'utf8')).version;
-  const catalog = { name: 'agentmouse', interface: { displayName: engine === 'fusion' ? 'AgentMouse Full' : 'AgentMouse Core' }, plugins: [{ name: 'agentmouse', version, source: { source: 'local', path: './plugin' }, policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' }, category: 'Productivity' }] };
+  const catalog = { name: 'agentmouse', interface: { displayName: 'AgentMouse' }, plugins: [{ name: 'agentmouse', version, source: { source: 'local', path: './plugin' }, policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' }, category: 'Productivity' }] };
   await mkdir(join(runtimeRoot, '.agents/plugins'), { recursive: true });
   await writeFile(join(runtimeRoot, '.agents/plugins/marketplace.json'), JSON.stringify(catalog, null, 2));
   await writeFile(join(runtimeRoot, 'marketplace.json'), JSON.stringify({ name: 'agentmouse', plugins: [{ name: 'agentmouse', version, source: './plugin', description: 'Background Windows computer use with an independent Agent pointer.' }] }, null, 2));
@@ -84,7 +83,7 @@ export async function installPlugins({ agents, sourceRoot, runtimeRoot, home = h
       if (agent === 'zcode') call(['plugins', 'enable', result.plugin]);
       const listing = JSON.parse(call(agent === 'codex' ? ['plugin', 'list', '--marketplace', 'agentmouse', '--json'] : ['plugins', 'list', '--json']));
       const installed = installedPlugin(agent, listing);
-      if (!installed || installed.enabled !== true || (agent === 'codex' && installed.installed !== true) || installed.diagnostics?.some(item => item.severity === 'error')) throw new Error('Plugin was not reported installed/enabled without errors.');
+      if (!installed || installed.version !== version || installed.enabled !== true || (agent === 'codex' && installed.installed !== true) || installed.diagnostics?.some(item => item.severity === 'error')) throw new Error('The requested plugin version was not reported installed and enabled without errors.');
       result.installed = installed;
     } catch (error) {
       throw new Error(`${agent} plugin installation failed: ${error.message}. Some registration steps may have completed; inspect ${agent}'s plugin list. No MCP-only success was reported.`);
