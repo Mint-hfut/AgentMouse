@@ -1,16 +1,24 @@
 # AgentMouse
 
-**Background computer use for AI agents on Windows, with a pointer independent of your real mouse.**
+**Let AI work in the background while you keep using your mouse.**
 
-[中文](README.zh.md) · [Compatibility and evidence](docs/compatibility.md) · [Releases](https://github.com/Mint-hfut/AgentMouse/releases)
+[中文](README.zh.md) · [Install](#install) · [Releases](https://github.com/Mint-hfut/AgentMouse/releases)
 
-Keep working while your agent observes and operates another app. AgentMouse combines a Windows controller, MCP server, reusable Agent Skills and installers for **Claude Code, Codex, ZCode, WorkBuddy and DSH**.
+Keep editing a document while an agent clicks, scrolls, or types in another supported app on the same Windows desktop. AgentMouse gives the agent a separate, invisible pointer and directs input to the selected window or Chrome tab.
 
-**Current source version: `0.8.0-beta.4`.** See [Releases](https://github.com/Mint-hfut/AgentMouse/releases) for prebuilt Windows ZIPs, or build from `main`.
+## How this differs from foreground computer use
 
-For web tasks, **Browser Bridge** reads real tab images and sends coordinate-based input through Chrome's debugger API. It uses your existing browser profile. Desktop apps use the native Windows capture and input path.
+| Aspect | Foreground computer use on a shared desktop | AgentMouse |
+|---|---|---|
+| Mouse and keyboard | Moves the system pointer and types into the focused window | Tracks its own pointer and sends input to the selected window or tab |
+| What the agent sees | The visible desktop, including any windows covering the target | A capture of the selected window or tab, with covered-window capture on supported targets |
+| What you can do meanwhile | Your mouse and keyboard use the same input path as the agent | Keep using your physical mouse and typing in the app you have in front |
 
-The mini status window sits at the bottom right of the primary display. The Agent pointer stays invisible. The Stop button cancels input, releases held buttons, and closes the controller. Authorized tasks can enable input through MCP.
+Windows desktop input injection, such as `SendInput`, uses the system mouse and keyboard input streams. AgentMouse uses Windows window messages for supported desktop apps and Chrome’s debugger API for paired tabs, with the existing browser profile. The Codex mailbox test recorded background input while foreground and keyboard focus stayed unchanged. [Windows input API](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) · [Codex mailbox test](docs/test-results/codex-background-mail-2026-11-16.json) · [Compatibility and evidence](docs/compatibility.md)
+
+The status window in the bottom-right corner shows whether the agent can send input. Click **Stop** to cancel the operation, release held buttons, and close the controller.
+
+AgentMouse supports **Claude Code, Codex, ZCode, WorkBuddy and DSH** through MCP and Agent Skills. The current `main` source version is `0.8.0-beta.4`. Get prebuilt Windows ZIPs from [Releases](https://github.com/Mint-hfut/AgentMouse/releases).
 
 [Code signing policy](docs/code-signing-policy.md) · [Privacy policy](docs/privacy-policy.md). Current release binaries are unsigned.
 

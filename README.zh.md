@@ -1,16 +1,24 @@
 # AgentMouse
 
-**让 AI Agent 在 Windows 后台操作应用，使用独立于用户鼠标的指针。**
+**让 AI 在 Windows 后台操作，你的鼠标照常使用。**
 
-[English](README.md) · [兼容性与实测记录](docs/compatibility.md) · [下载](https://github.com/Mint-hfut/AgentMouse/releases)
+[English](README.md) · [安装](#一键安装到智能体) · [下载](https://github.com/Mint-hfut/AgentMouse/releases)
 
-项目包含 Windows 控制程序、MCP 服务、Agent Skills 和安装脚本，接入 **Claude Code、Codex、ZCode、WorkBuddy、DSH**。
+你可以继续编辑文档，同时让 Agent 在同一台 Windows 电脑上点击、滚动或填写另一个受支持的应用。AgentMouse 为 Agent 提供独立、不可见的指针，并把输入发给指定的窗口或 Chrome 标签页。
 
-**当前 `main` 源码版本为 `0.8.0-beta.4`。** 可在 [Releases](https://github.com/Mint-hfut/AgentMouse/releases) 下载 Windows ZIP，也可从 `main` 构建。
+## 与常见前台式 Computer Use 的区别
 
-网页任务使用 **Browser Bridge**，通过 Chrome 调试接口读取真实标签页画面并按坐标发送输入，可沿用当前浏览器资料和登录状态。桌面应用使用 Windows 原生窗口采集和输入通道。
+| 对比项 | 同一桌面上的前台式 Computer Use | AgentMouse |
+|---|---|---|
+| 鼠标和键盘 | 移动系统指针，在当前获得焦点的窗口打字 | 使用独立的 Agent 指针，向指定窗口或标签页发送输入 |
+| Agent 看到的画面 | 读取桌面可见画面，目标被盖住时会看到遮挡它的窗口 | 直接采集指定窗口或标签页，受支持的目标被遮挡时仍可读取 |
+| 用户同时能做什么 | 和 Agent 共用桌面的鼠标与键盘输入通道 | 继续在自己的前台窗口中使用鼠标和键盘 |
 
-控制器采用主屏右下角的迷你状态窗，Agent 指针保持不可见。点击“终止”会取消输入、释放按键并关闭控制器。用户授权后，Agent 可通过 MCP 启用输入。
+Windows 的 `SendInput` 等接口使用系统鼠标和键盘输入流。AgentMouse 通过窗口消息操作受支持的桌面应用，通过 Chrome 调试接口操作已配对的标签页，并沿用现有浏览器资料。Codex 邮箱验收记录了后台操作过程中前台窗口和键盘焦点保持不变。[Windows 输入接口](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) · [Codex 邮箱验收](docs/test-results/codex-background-mail-2026-11-16.json) · [兼容性与实测记录](docs/compatibility.md)
+
+右下角的迷你状态窗显示 Agent 是否可以发送输入。点击 **终止** 即可取消操作、释放按键并关闭控制器。
+
+AgentMouse 通过 MCP 和 Agent Skills 接入 **Claude Code、Codex、ZCode、WorkBuddy、DSH**。当前 `main` 源码版本为 `0.8.0-beta.4`，Windows 安装包见 [Releases](https://github.com/Mint-hfut/AgentMouse/releases)。
 
 [代码签名政策](docs/code-signing-policy.md) · [隐私说明](docs/privacy-policy.md)。当前发行文件尚未签名。
 
