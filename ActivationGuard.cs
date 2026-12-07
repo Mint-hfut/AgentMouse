@@ -11,6 +11,8 @@ internal sealed class ActivationGuard : IDisposable {
     private delegate bool ReadPointer(out Native.Point point);
     private static readonly object observerLock = new object();
     private static readonly List<IntPtr> observerModules = new List<IntPtr>();
+    private static readonly object stageLock = new object();
+    private static string stagedSourcePath, stagedTargetPath;
 
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     private struct ProcessEntry {
@@ -57,7 +59,7 @@ internal sealed class ActivationGuard : IDisposable {
         return false;
     }
 
-    private static string LibraryPath {
+    private static string SourceLibraryPath {
         get {
             string manifest = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AgentMouse.Guard.current");
             if(!File.Exists(manifest)) return null;
@@ -66,9 +68,50 @@ internal sealed class ActivationGuard : IDisposable {
             return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "guards", name);
         }
     }
+
+    /// <summary>Stages the content-addressed guard DLL under %LOCALAPPDATA%\AgentMouse\guards so target processes
+    /// injected via SetWindowsHookEx never hold file locks inside plugin cache or install directories.</summary>
+    private static string LibraryPath {
+        get {
+            string source = SourceLibraryPath;
+            if(source == null || !File.Exists(source)) return source;
+            lock(stageLock) {
+                if(stagedSourcePath == source && stagedTargetPath != null && File.Exists(stagedTargetPath))
+                    return stagedTargetPath;
+                try {
+                    string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                    if(string.IsNullOrEmpty(baseDir)) baseDir = Path.GetTempPath();
+                    string stageDir = Path.Combine(baseDir, "AgentMouse", "guards");
+                    Directory.CreateDirectory(stageDir);
+                    string target = Path.Combine(stageDir, Path.GetFileName(source));
+                    long sourceLen = new FileInfo(source).Length;
+                    if(!File.Exists(target) || new FileInfo(target).Length != sourceLen) {
+                        string temp = target + "." + Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        try {
+                            File.Copy(source, temp, true);
+                            if(File.Exists(target) && new FileInfo(target).Length != sourceLen)
+                                try { File.Delete(target); } catch(Exception) { }
+                            try {
+                                File.Move(temp, target);
+                            } catch(IOException) {
+                                if(!File.Exists(target) || new FileInfo(target).Length != sourceLen) throw;
+                            }
+                        } finally {
+                            try { if(File.Exists(temp)) File.Delete(temp); } catch(Exception) { }
+                        }
+                    }
+                    stagedSourcePath = source;
+                    stagedTargetPath = target;
+                    return target;
+                } catch(Exception) {
+                    return source;
+                }
+            }
+        }
+    }
     internal static bool Available {
         get {
-            var path = LibraryPath;
+            var path = SourceLibraryPath;
             return path != null && File.Exists(path);
         }
     }

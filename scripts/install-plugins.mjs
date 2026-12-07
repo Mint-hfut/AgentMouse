@@ -86,7 +86,10 @@ export async function installPlugins({ agents, sourceRoot, runtimeRoot, home = h
       if (!installed || installed.version !== version || installed.enabled !== true || (agent === 'codex' && installed.installed !== true) || installed.diagnostics?.some(item => item.severity === 'error')) throw new Error('The requested plugin version was not reported installed and enabled without errors.');
       result.installed = installed;
     } catch (error) {
-      throw new Error(`${agent} plugin installation failed: ${error.message}. Some registration steps may have completed; inspect ${agent}'s plugin list. No MCP-only success was reported.`);
+      const lockHint = /os error 32|另一个程序正在使用此文件|being used by another process|EBUSY|EPERM/i.test(error.message)
+        ? ` Close the ${agent} desktop/CLI app (including system tray) so old AgentMouse plugin cache processes exit, then re-run install.`
+        : '';
+      throw new Error(`${agent} plugin installation failed: ${error.message}.${lockHint} Some registration steps may have completed; inspect ${agent}'s plugin list. No MCP-only success was reported.`);
     }
   }
   return results;
