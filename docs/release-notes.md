@@ -1,3 +1,15 @@
+# 0.8.1
+
+维护更新：零后台残留、解除安装/插件目录占用、支持 Codex 桌面版直装与一键卸载。
+
+- **新增一键卸载脚本**：提供双击即可运行的 `uninstall.cmd` 与 `uninstall.mjs`（支持交互式选择、单客户端/全量卸载与 `--dry-run` 预览），精准清理 AgentMouse 插件、MCP 配置、Skills、本地运行目录与浏览器桥接，绝不误伤其他插件或配置。
+- **退出后零后台进程/服务残留**：Chrome 桥接服务 `bridge-daemon.mjs` 新增本地鉴权 `/shutdown` 与自动空闲退出机制，随 `pointer_close` 立即退出或在控制器关闭后数秒内自动结束；`AgentMouse.exe` 暂停后由 15 分钟缩短至 30 秒自动彻底退出并同步关闭后台截图子进程。
+- **彻底解决文件/目录占用（`os error 32`）**：
+  - Guard DLL 在注入前自动拷贝到共享目录 `%LOCALAPPDATA%\AgentMouse\guards\` 加载，不再锁死插件缓存或解压目录；
+  - 所有后台启动子进程显式绑定工作目录（`cwd`），安装完成后解压目录可随时删除；
+  - 插件安装遇文件占用时给出明确的客户端关闭提示。
+- **Codex 桌面版直装支持**：自动探测 Windows 商店版 / 桌面版 `OpenAI.Codex` 内置的 `codex.exe`，无需额外安装 Codex CLI 即可完成原生插件安装。
+
 # 0.8.0
 
 AgentMouse 正式版发布：面向 AI Agent 的真后台、零干扰桌面与浏览器自动化 MCP 服务。
@@ -7,6 +19,18 @@ AgentMouse 正式版发布：面向 AI Agent 的真后台、零干扰桌面与�
 - **20 个统一 MCP 工具**：提供 `pointer_batch`（1–30 步单次连招）、`pointer_read_text` / `pointer_scroll_find` / `pointer_wait`（零图像 Token 本地 Windows OCR）、`pointer_observe(useUiTree=true)` 可选控件编号、`pointer_multi_select` / `pointer_multi_edit` 以及局部像素 Diff + OCR 自动核验。
 - **5 秒引导安装 Chrome 后台扩展**：新增 `install-chrome-extension.cmd` 与 `node agentmouse.mjs browser-install`，一键复制目录、打开 `chrome://extensions` 并实时检测连入，解锁非当前激活标签页与最小化 Chrome 窗口的后台操控。
 - **单一轻量化 Windows x64 安装包**：统一为纯 Node.js MCP + 原生控制器（`AgentMouse-0.8.0-windows-x64.zip` + SHA-256 校验），零 Python / `uv` 依赖。
+
+# 0.8.1
+
+维护更新：零后台残留、解除安装/插件目录占用、支持 Codex 桌面版直装与一键卸载。
+
+- **新增一键卸载脚本**：提供双击即可运行的 `uninstall.cmd` 与 `uninstall.mjs`（支持交互式选择、单客户端/全量卸载与 `--dry-run` 预览），精准清理 AgentMouse 插件、MCP 配置、Skills、本地运行目录与浏览器桥接，绝不误伤其他插件或配置。
+- **退出后零后台进程/服务残留**：Chrome 桥接服务 `bridge-daemon.mjs` 新增本地鉴权 `/shutdown` 与自动空闲退出机制，随 `pointer_close` 立即退出或在控制器关闭后数秒内自动结束；`AgentMouse.exe` 暂停后由 15 分钟缩短至 30 秒自动彻底退出并同步关闭后台截图子进程。
+- **彻底解决文件/目录占用（`os error 32`）**：
+  - Guard DLL 在注入前自动拷贝到共享目录 `%LOCALAPPDATA%\AgentMouse\guards\` 加载，不再锁死插件缓存或解压目录；
+  - 所有后台启动子进程显式绑定工作目录（`cwd`），安装完成后解压目录可随时删除；
+  - 插件安装遇文件占用时给出明确的客户端关闭提示。
+- **Codex 桌面版直装支持**：自动探测 Windows 商店版 / 桌面版 `OpenAI.Codex` 内置的 `codex.exe`，无需额外安装 Codex CLI 即可完成原生插件安装。
 
 # 0.8.0-beta.4
 

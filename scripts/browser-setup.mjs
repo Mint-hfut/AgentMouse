@@ -67,7 +67,7 @@ function copyPathToClipboard(text) {
 
 function launchDetached(executable, args) {
   return new Promise(resolve => {
-    const child = spawn(executable, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    const child = spawn(executable, args, { cwd: homedir(), detached: true, stdio: 'ignore', windowsHide: false });
     child.once('error', () => resolve(false));
     child.once('spawn', () => { child.unref(); resolve(true); });
   });

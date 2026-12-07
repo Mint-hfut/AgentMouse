@@ -61,9 +61,11 @@ internal sealed class MainForm : Form {
                 if(!hiddenIdle&&InputTracker.Milliseconds(pausedAt)>600){
                     Native.ShowWindow(Handle,0);
                     hiddenIdle=true;
-                }else if(hiddenIdle&&engine.IdleSeconds>900.0){
+                }else if(hiddenIdle&&InputTracker.Milliseconds(pausedAt)>30000&&engine.IdleSeconds>30.0){
                     Close();return;
                 }
+            }else if(!everArmed&&!engine.Busy&&!engine.Stopped&&engine.IdleSeconds>60.0){
+                Close();return;
             }
             state.Text=!engine.InputMonitoringReady?"输入监测不可用":engine.Busy?"正在操作":engine.Armed?"待命中":"已暂停";
             if(state.AccessibleDescription!=engine.Message){
@@ -115,6 +117,7 @@ internal sealed class MainForm : Form {
     protected override void OnFormClosed(FormClosedEventArgs e){
         if(sentinelFgHook!=IntPtr.Zero){Native.UnhookWinEvent(sentinelFgHook);sentinelFgHook=IntPtr.Zero;}
         if(sentinelShowHook!=IntPtr.Zero){Native.UnhookWinEvent(sentinelShowHook);sentinelShowHook=IntPtr.Zero;}
+        WindowCapture.Reset();
         server.Dispose();timer.Dispose();details.Dispose();
         if(hotkey)Native.UnregisterHotKey(Handle,1);
         base.OnFormClosed(e);

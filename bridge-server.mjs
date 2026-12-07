@@ -4,9 +4,9 @@ import { BrowserPointer } from './browser-pointer.mjs';
 
 const allowed = new Set(['Emulation.setFocusEmulationEnabled', 'Page.getLayoutMetrics', 'Page.captureScreenshot', 'Input.dispatchMouseEvent', 'Input.setInterceptDrags', 'Input.dispatchDragEvent', 'Input.cancelDragging', 'Input.insertText', 'Input.dispatchKeyEvent']);
 const failure = (code, message) => Object.assign(new Error(message), { code });
-export function createBrowserBridge({ token, extensionId, checkPermission, pauseController = async () => {}, version = '0.6.0' }) {
+export function createBrowserBridge({ token, extensionId, checkPermission, pauseController = async () => {}, onShutdown = null, version = '0.6.0' }) {
   if (!/^[a-f0-9]{64}$/.test(token) || !/^[a-p]{32}$/.test(extensionId)) throw new Error('Invalid bridge pairing configuration.');
-  const queue = [], pending = new Map(), pointers = new Map(); let waiter, seen = 0, browserClient, busy = false;
+  const queue = [], pending = new Map(), pointers = new Map(); let waiter, seen = 0, browserClient, busy = false, lastActivity = Date.now();
   const origin = 'chrome-extension://' + extensionId;
   const connected = () => !!waiter || Date.now() - seen < 5000;
   function command(op, details = {}) {
@@ -51,7 +51,7 @@ export function createBrowserBridge({ token, extensionId, checkPermission, pause
     if (supplied.length !== token.length || !timingSafeEqual(supplied, Buffer.from(token))) { reply(403, { error: 'Pairing token required' }); return; }
     const url = new URL(request.url, 'http://127.0.0.1');
     try {
-      if (request.method === 'GET' && url.pathname === '/health') { reply(200, { version, connected: connected() }); return; }
+      if (request.method === 'GET' && url.pathname === '/health') { lastActivity = Date.now(); reply(200, { version, connected: connected() }); return; }
       if (request.method === 'GET' && url.pathname === '/next') {
         const client = String(request.headers['x-agentmouse-client'] || '');
         if (!/^[a-f0-9-]{36}$/.test(client)) throw failure('invalid_client', 'Missing browser instance identity.');
@@ -73,9 +73,15 @@ export function createBrowserBridge({ token, extensionId, checkPermission, pause
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       if (request.method === 'POST' && url.pathname === '/reply') { seen = Date.now(); pending.get(body.id)?.(body); pending.delete(body.id); reply(200, { ok: true }); return; }
       if (request.method === 'POST' && url.pathname === '/event') { if (['Input.dragIntercepted', 'AgentMouse.leaseExpired'].includes(body.method)) pointers.get(body.tabId)?.event(body.method, body.params); reply(200, { ok: true }); return; }
-      if (request.method === 'POST' && url.pathname === '/call') { reply(200, { ok: true, result: await call(body, response) }); return; }
+      if (request.method === 'POST' && url.pathname === '/call') { lastActivity = Date.now(); reply(200, { ok: true, result: await call(body, response) }); return; }
+      if (request.method === 'POST' && url.pathname === '/shutdown') {
+        if (requestOrigin) { reply(403, { error: 'Forbidden origin' }); return; }
+        reply(200, { ok: true, shuttingDown: true });
+        onShutdown?.();
+        return;
+      }
       reply(404, { error: 'Unknown bridge endpoint' });
     } catch (error) { reply(400, { ok: false, error: { code: error.code || 'bridge_error', message: error.message } }); }
   });
-  return { server, async close() { await pause().catch(() => {}); if (waiter) { const send = waiter; waiter = null; send({ op: 'idle' }); } for (const callback of pending.values()) callback({ error: 'Bridge stopped' }); pending.clear(); server.closeAllConnections?.(); await new Promise(done => server.close(done)); } };
+  return { server, isBusy: () => busy, lastActivity: () => lastActivity, async close() { await pause().catch(() => {}); if (waiter) { const send = waiter; waiter = null; send({ op: 'idle' }); } for (const callback of pending.values()) callback({ error: 'Bridge stopped' }); pending.clear(); server.closeAllConnections?.(); await new Promise(done => server.close(done)); } };
 }

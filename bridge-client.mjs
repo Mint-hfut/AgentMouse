@@ -35,13 +35,17 @@ export async function ensureBridge(config) {
   if (!starting) starting = (async () => {
     const log = await open(join(config.directory, 'bridge.log'), 'a', 0o600);
     try {
-      const child = spawn(config.node || process.execPath, [join(config.directory, 'bridge-daemon.mjs'), config.directory], { detached: true, windowsHide: true, stdio: ['ignore', 'ignore', log.fd] });
+      const child = spawn(config.node || process.execPath, [join(config.directory, 'bridge-daemon.mjs'), config.directory], { cwd: config.directory, detached: true, windowsHide: true, stdio: ['ignore', 'ignore', log.fd] });
       await new Promise((done, fail) => { child.once('error', fail); child.once('spawn', () => { child.unref(); done(); }); });
     } finally { await log.close(); }
     for (let i = 0; i < 40; i++) { try { await bridgeRequest(config, '/health'); return; } catch {} await new Promise(done => setTimeout(done, 100)); }
     throw Object.assign(new Error('Browser bridge could not start. Re-run browser-setup or inspect its local log.'), { code: 'browser_unavailable' });
   })().finally(() => { starting = null; });
   return starting;
+}
+export async function shutdownBridge(config) {
+  if (!config) return false;
+  try { await bridgeRequest(config, '/shutdown', {}); return true; } catch { return false; }
 }
 export async function browserCall(body, env = process.env) {
   const config = await bridgeConfig(env);

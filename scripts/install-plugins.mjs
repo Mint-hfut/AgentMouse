@@ -5,7 +5,27 @@ import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { copyRuntime } from './install-lib.mjs';
 
+function findCodexDesktop(env = process.env) {
+  const direct = [
+    join(env.LOCALAPPDATA || join(homedir(), 'AppData/Local'), 'Programs/Codex/resources/codex.exe'),
+    join(env.ProgramFiles || 'C:/Program Files', 'Codex/resources/codex.exe'),
+  ].find(file => existsSync(file));
+  if (direct) return direct;
+  try {
+    const location = execFileSync('powershell.exe', ['-NoProfile', '-Command', "(Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty InstallLocation)"], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (location) {
+      const bundled = join(location, 'app', 'resources', 'codex.exe');
+      if (existsSync(bundled)) return bundled;
+    }
+  } catch {}
+  return null;
+}
+
 export function findClient(agent, env = process.env) {
+  if (agent === 'codex') {
+    const desktop = findCodexDesktop(env);
+    if (desktop) return { executable: desktop, args: [] };
+  }
   const pathDirs = String(env.PATH || '').split(';').filter(Boolean);
   const candidates = agent === 'codex'
     ? [join(env.APPDATA || join(homedir(), 'AppData/Roaming'), 'npm/node_modules/@openai/codex/bin/codex.js'), ...pathDirs.map(dir => join(dir, 'node_modules/@openai/codex/bin/codex.js'))]
@@ -16,7 +36,7 @@ export function findClient(agent, env = process.env) {
     const native = execFileSync('where.exe', [agent + '.exe'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim().split(/\r?\n/).find(file => existsSync(file));
     if (native) return { executable: native, args: [] };
   } catch {}
-  throw new Error(`${agent} plugin CLI was not found. Install its CLI/client, or explicitly choose --mode mcp (MCP + skills only; no plugin card).`);
+  throw new Error(`${agent} plugin CLI was not found. Install its desktop app/CLI, or explicitly choose --mode mcp (MCP + skills only; no plugin card).`);
 }
 
 export function installedPlugin(agent, listing) {

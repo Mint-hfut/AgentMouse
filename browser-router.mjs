@@ -1,4 +1,4 @@
-import { browserCall, bridgeConfig, bridgeRequest } from './bridge-client.mjs';
+import { browserCall, bridgeConfig, bridgeRequest, shutdownBridge } from './bridge-client.mjs';
 
 export function browserRouter(nativeCall) {
   const browserObservations = new Map();
@@ -50,6 +50,11 @@ export function browserRouter(nativeCall) {
       if (request.method === 'release_capture') {
         const native = nativeCall(request);
         try { if (await bridgeConfig()) await browserCall({ method: 'release_capture' }); } catch {}
+        return native;
+      }
+      if (request.method === 'close') {
+        const native = nativeCall(request);
+        try { const config = await bridgeConfig(); if (config) await shutdownBridge(config); } catch {}
         return native;
       }
       return nativeCall(request);

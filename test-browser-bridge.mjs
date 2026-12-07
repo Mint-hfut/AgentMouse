@@ -5,7 +5,7 @@ import { join, resolve, dirname, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { guidedBrowserInstall, setupBrowserBridge } from './scripts/browser-setup.mjs';
 import { createBrowserBridge } from './bridge-server.mjs';
-import { bridgeRequest, ensureBridge } from './bridge-client.mjs';
+import { bridgeRequest, ensureBridge, shutdownBridge } from './bridge-client.mjs';
 
 const temp = await mkdtemp(join(tmpdir(), 'agentmouse-pairing-')); let bridge, polling, closing = false;
 try {
@@ -18,7 +18,8 @@ try {
   await setupBrowserBridge({ sourceRoot: resolve('.'), home: temp, env });
   assert.equal(JSON.parse(await readFile(join(installed.stateRoot, 'config.json'), 'utf8')).token, config.token);
   const commands = [], png = Buffer.alloc(24);Buffer.from([137,80,78,71,13,10,26,10]).copy(png);png.writeUInt32BE(100,16);png.writeUInt32BE(100,20);
-  bridge = createBrowserBridge({ token: config.token, version: config.version, extensionId: installed.extensionId, checkPermission: async () => ({ armed: true, foregroundWindowId: 'code' }) });
+  let shutdownCalled = false;
+  bridge = createBrowserBridge({ token: config.token, version: config.version, extensionId: installed.extensionId, checkPermission: async () => ({ armed: true, foregroundWindowId: 'code' }), onShutdown: () => { shutdownCalled = true; } });
   await new Promise(done => bridge.server.listen(0, '127.0.0.1', done));config.port = bridge.server.address().port;
   await writeFile(join(installed.stateRoot, 'config.json'), JSON.stringify(config));
   const base = 'http://127.0.0.1:' + config.port;
@@ -49,7 +50,11 @@ try {
   const clicked = (await bridgeRequest(config, '/call', { method: 'click', tabId: 1, observationId: observed.observationId, x: 20, y: 30 })).result;
   assert.equal(clicked.buttonReleased, true);assert.ok(commands.some(item => item.method === 'Input.dispatchMouseEvent' && item.params.type === 'mousePressed'));
   await bridgeRequest(config, '/call', { method: 'pause' });
-  console.log('PASS browser bridge: private pairing, repeat setup, authenticated loopback, origin rejection, command routing and release; extension transport is simulated here');
+  assert.equal((await fetch(base + '/shutdown', { method: 'POST', headers })).status, 403);
+  assert.equal(shutdownCalled, false);
+  assert.equal(await shutdownBridge(config), true);
+  assert.equal(shutdownCalled, true);
+  console.log('PASS browser bridge: private pairing, repeat setup, authenticated loopback, origin rejection, command routing, release and shutdown; extension transport is simulated here');
 } finally {
   closing = true;if (bridge) await bridge.close();if (polling) await polling;
   assert.equal(dirname(resolve(temp)), resolve(tmpdir()));assert.ok(basename(temp).startsWith('agentmouse-pairing-'));await rm(temp, { recursive: true, force: true });

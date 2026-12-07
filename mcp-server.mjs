@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const version = existsSync(join(root, 'package.json')) ? JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version : 'source';
@@ -786,7 +787,7 @@ async function openApp(allowInput = false) {
   if (existing.ok) return allowInput ? callApp({ method: 'enable' }) : existing;
   if (existing.error?.code !== 'not_running') return existing;
   await new Promise((resolve, reject) => {
-    const child = spawn(join(root, 'dist', 'AgentMouse.exe'), [], { detached: true, stdio: 'ignore', windowsHide: false });
+    const child = spawn(join(root, 'dist', 'AgentMouse.exe'), [], { cwd: homedir(), detached: true, stdio: 'ignore', windowsHide: false });
     child.once('error', reject);
     child.once('spawn', () => { child.unref(); resolve(); });
   });
