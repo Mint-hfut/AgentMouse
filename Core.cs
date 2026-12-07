@@ -256,7 +256,7 @@ internal sealed class GuardSession : IDisposable {
 }
 internal sealed class KeyStroke { internal uint Vk; internal int Modifiers; internal char Char; }
 internal sealed class Engine {
-    internal const string Version="0.8.1";
+    internal const string Version="0.8.2";
     internal const int GuardIdleMilliseconds=20000;
     internal const int ObservationValidMs=1800000;
     internal const int MaxObservationUses=1000;

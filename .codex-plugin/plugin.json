@@ -1,6 +1,6 @@
 {
   "name": "agentmouse",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Windows desktop computer use with shared MCP tools, skills and control commands.",
   "skills": "./skills/",
   "mcpServers": "./adapters/codex/mcp.json",

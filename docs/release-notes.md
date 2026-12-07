@@ -1,3 +1,14 @@
+# 0.8.2
+
+维护更新：补齐 Claude 桌面版全形态原生插件、DSH 原生插件包与 Windows `.cmd` 健壮性修复。
+
+- **Claude 桌面版全形态原生支持**：
+  - 自动发现 Claude 桌面版内置 `claude.exe`，通过 `claude plugin marketplace add` / `install` 注册为 Claude Code 原生插件（并清理 `~/.claude.json` 重复项避免冲突）；
+  - 自动写入 Claude 桌面版 `Settings -> Customize -> Plugins`（`cowork_plugins` + `cowork_settings.json`）与 `Settings -> Developer` 本地 MCP（`claude_desktop_config.json`，兼容标准与 `Claude-3p` 路径）；
+  - 卸载器 `uninstall.cmd` 完整对称清理以上三处插件与配置。
+- **DSH 原生插件包支持（`@local/agentmouse`）**：安装器自动生成含图标和中英文元信息的标准 DSH Bundle，并通过 `dsh plugin add` 正式注册到插件列表显示卡片（同时支持 `uninstall.cmd` 对称卸载）。
+- **Windows `.cmd` 入口修复**：统一 `install.cmd`、`uninstall.cmd`、`install-chrome-extension.cmd` 为标准 Windows `CRLF` 换行与 UTF-8 控制台编码，并在用户直接于未解压的 ZIP 窗口中双击时给出明确的中文/英文解压提示。
+
 # 0.8.1
 
 维护更新：零后台残留、解除安装/插件目录占用、支持 Codex 桌面版直装与一键卸载。
@@ -19,6 +30,17 @@ AgentMouse 正式版发布：面向 AI Agent 的真后台、零干扰桌面与�
 - **20 个统一 MCP 工具**：提供 `pointer_batch`（1–30 步单次连招）、`pointer_read_text` / `pointer_scroll_find` / `pointer_wait`（零图像 Token 本地 Windows OCR）、`pointer_observe(useUiTree=true)` 可选控件编号、`pointer_multi_select` / `pointer_multi_edit` 以及局部像素 Diff + OCR 自动核验。
 - **5 秒引导安装 Chrome 后台扩展**：新增 `install-chrome-extension.cmd` 与 `node agentmouse.mjs browser-install`，一键复制目录、打开 `chrome://extensions` 并实时检测连入，解锁非当前激活标签页与最小化 Chrome 窗口的后台操控。
 - **单一轻量化 Windows x64 安装包**：统一为纯 Node.js MCP + 原生控制器（`AgentMouse-0.8.0-windows-x64.zip` + SHA-256 校验），零 Python / `uv` 依赖。
+
+# 0.8.2
+
+维护更新：补齐 Claude 桌面版全形态原生插件、DSH 原生插件包与 Windows `.cmd` 健壮性修复。
+
+- **Claude 桌面版全形态原生支持**：
+  - 自动发现 Claude 桌面版内置 `claude.exe`，通过 `claude plugin marketplace add` / `install` 注册为 Claude Code 原生插件（并清理 `~/.claude.json` 重复项避免冲突）；
+  - 自动写入 Claude 桌面版 `Settings -> Customize -> Plugins`（`cowork_plugins` + `cowork_settings.json`）与 `Settings -> Developer` 本地 MCP（`claude_desktop_config.json`，兼容标准与 `Claude-3p` 路径）；
+  - 卸载器 `uninstall.cmd` 完整对称清理以上三处插件与配置。
+- **DSH 原生插件包支持（`@local/agentmouse`）**：安装器自动生成含图标和中英文元信息的标准 DSH Bundle，并通过 `dsh plugin add` 正式注册到插件列表显示卡片（同时支持 `uninstall.cmd` 对称卸载）。
+- **Windows `.cmd` 入口修复**：统一 `install.cmd`、`uninstall.cmd`、`install-chrome-extension.cmd` 为标准 Windows `CRLF` 换行与 UTF-8 控制台编码，并在用户直接于未解压的 ZIP 窗口中双击时给出明确的中文/英文解压提示。
 
 # 0.8.1
 

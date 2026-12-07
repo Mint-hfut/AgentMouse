@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile, rm, rename, unlink, mkdir, readdir, lstat, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { join, dirname, resolve } from 'node:path';
@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { parseDocument, isSeq, isMap } from 'yaml';
 import { AGENTS, hostPaths, normalizeAgents } from './install-lib.mjs';
-import { findClient, installedPlugin } from './install-plugins.mjs';
+import { findClient, findClaudeDesktopConfigPaths, findClaudeCoworkOrgDirs, findDshCli, installedPlugin } from './install-plugins.mjs';
 import { bridgeConfig, shutdownBridge } from '../bridge-client.mjs';
 
 export const AGENTMOUSE_SKILLS = ['agentmouse', 'agentmouse-doctor', 'agentmouse-start', 'agentmouse-status', 'agentmouse-stop'];
@@ -87,33 +87,6 @@ export function unmergeDsh(text) {
   return { changed: true, text: output };
 }
 
-function findClaudeClient(env = process.env) {
-  const local = env.LOCALAPPDATA || join(homedir(), 'AppData/Local');
-  for (const base of [join(local, 'Claude-3p/claude-code'), join(local, 'Claude/claude-code')]) {
-    try {
-      if (!existsSync(base)) continue;
-      for (const ver of readdirSyncSafe(base).reverse()) {
-        const verDir = join(base, ver);
-        for (const sub of readdirSyncSafe(verDir)) {
-          const exe = join(verDir, sub, 'claude.exe');
-          if (existsSync(exe)) return { executable: exe, args: [] };
-        }
-        const direct = join(verDir, 'claude.exe');
-        if (existsSync(direct)) return { executable: direct, args: [] };
-      }
-    } catch {}
-  }
-  try {
-    const found = execFileSync('where.exe', ['claude.cmd'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim().split(/\r?\n/).find(f => existsSync(f));
-    if (found) return { executable: 'cmd.exe', args: ['/c', found] };
-  } catch {}
-  return null;
-}
-
-function readdirSyncSafe(dir) {
-  try { return readdirSync(dir); } catch { return []; }
-}
-
 export async function stopAgentMouseProcesses({ env = process.env, dryRun = false } = {}) {
   const stopped = [];
   if (dryRun) return stopped;
@@ -187,8 +160,7 @@ export async function uninstallAgentMouse({
     if (!['codex', 'zcode', 'claude-code'].includes(agent)) continue;
     let client = clients[agent];
     if (!client) {
-      if (agent === 'claude-code') client = findClaudeClient(env);
-      else { try { client = findClient(agent, env); } catch {} }
+      try { client = findClient(agent, env); } catch {}
     }
     if (!client) continue;
 
@@ -240,13 +212,14 @@ export async function uninstallAgentMouse({
           report.pluginsRemoved.push('zcode:marketplace:agentmouse');
         }
       } else if (agent === 'claude-code') {
-        const out = call(['plugin', 'list']);
-        if (/agentmouse@agentmouse/.test(out)) {
+        const list = JSON.parse(call(['plugin', 'list', '--json']));
+        const old = installedPlugin('claude-code', list);
+        if (old) {
           if (!dryRun) call(['plugin', 'uninstall', 'agentmouse@agentmouse']);
           report.pluginsRemoved.push('claude-code:agentmouse@agentmouse');
         }
-        const mOut = call(['plugin', 'marketplace', 'list']);
-        if (/\bagentmouse\b/.test(mOut)) {
+        const markets = JSON.parse(call(['plugin', 'marketplace', 'list', '--json']));
+        if (Array.isArray(markets) && markets.some(m => (m.id || m.name) === 'agentmouse')) {
           if (!dryRun) call(['plugin', 'marketplace', 'remove', 'agentmouse']);
           report.pluginsRemoved.push('claude-code:marketplace:agentmouse');
         }
@@ -270,6 +243,31 @@ export async function uninstallAgentMouse({
         }
       } catch {}
       for (const prof of profilesToCheck) {
+        const pkgPath = join(dshHome, 'profiles', prof, 'package.json');
+        if (existsSync(pkgPath) && prof !== 'desktop') {
+          try {
+            const pkg = JSON.parse((await readFile(pkgPath, 'utf8')).replace(/^\uFEFF/, ''));
+            if (pkg?.dependencies?.['@local/agentmouse'] || pkg?.dsh?.profile?.bundles?.includes('@local/agentmouse')) {
+              const dshCli = clients.dsh || findDshCli(env);
+              if (dshCli) {
+                if (!dryRun) {
+                  run(dshCli.executable, [...dshCli.args, 'plugin', '--profile', prof, 'remove', '@local/agentmouse'], {
+                    cwd: home,
+                    env: { ...env, USERPROFILE: home, HOME: home, DSH_HOME: dshHome },
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                    windowsHide: true,
+                    timeout: 60000,
+                    maxBuffer: 8 * 1024 * 1024,
+                  });
+                }
+                report.pluginsRemoved.push(`dsh:${prof}:@local/agentmouse`);
+              }
+            }
+          } catch (error) {
+            report.warnings.push(`dsh (${prof}) bundle removal warning: ${error.message}`);
+          }
+        }
         const patchPath = join(dshHome, 'profiles', prof, 'cordis.patch.yml');
         const resolved = await destinationPath(patchPath);
         const before = await optionalRead(resolved);
@@ -302,6 +300,42 @@ export async function uninstallAgentMouse({
     }
     if (paths.commands) {
       await safeRemovePath(paths.commands, { dryRun, removed: report.pathsRemoved, warnings: report.warnings });
+    }
+    if (agent === 'claude-code') {
+      for (const desktopCfg of findClaudeDesktopConfigPaths(home, env)) {
+        const resolvedDesktop = await destinationPath(desktopCfg);
+        const beforeDesktop = await optionalRead(resolvedDesktop);
+        if (!beforeDesktop) continue;
+        const desktopRes = unmergeJson(beforeDesktop.toString('utf8'), ['mcpServers']);
+        if (desktopRes.changed) {
+          if (!dryRun) await atomicWrite(resolvedDesktop, Buffer.from(desktopRes.text, 'utf8'));
+          report.configsUpdated.push(resolvedDesktop);
+        }
+      }
+      for (const orgDir of findClaudeCoworkOrgDirs(home, env)) {
+        const coworkDir = join(orgDir, 'cowork_plugins');
+        for (const [file, keys] of [
+          [join(coworkDir, 'known_marketplaces.json'), []],
+          [join(coworkDir, 'installed_plugins.json'), ['plugins']],
+          [join(orgDir, 'cowork_settings.json'), ['enabledPlugins']],
+        ]) {
+          const beforeFile = await optionalRead(file);
+          if (!beforeFile) continue;
+          const targetKey = keys.length === 0 ? 'agentmouse' : 'agentmouse@agentmouse';
+          try {
+            const parsed = JSON.parse(beforeFile.toString('utf8').replace(/^\uFEFF/, ''));
+            let cur = parsed;
+            for (const k of keys) cur = cur?.[k];
+            if (cur && Object.prototype.hasOwnProperty.call(cur, targetKey)) {
+              delete cur[targetKey];
+              if (!dryRun) await atomicWrite(file, Buffer.from(JSON.stringify(parsed, null, 2) + '\n', 'utf8'));
+              report.configsUpdated.push(file);
+            }
+          } catch {}
+        }
+        await safeRemovePath(join(coworkDir, 'marketplaces', 'agentmouse'), { dryRun, removed: report.pathsRemoved, warnings: report.warnings });
+        await safeRemovePath(join(coworkDir, 'cache', 'agentmouse'), { dryRun, removed: report.pathsRemoved, warnings: report.warnings });
+      }
     }
   }
 

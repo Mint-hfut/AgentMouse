@@ -1,6 +1,7 @@
 {
   "name": "agentmouse",
-  "version": "0.8.1",
+  "version": "0.8.2",
+  "author": { "name": "Mint-hfut" },
   "description": "Windows desktop computer use with shared MCP tools, skills and control commands.",
   "mcpServers": "./.mcp.json"
 }

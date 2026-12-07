@@ -58,16 +58,37 @@ try {
   }
   // Packaged Windows hosts can redirect LocalAppData; persist the physical path for other processes.
   if (!options.dryRun) { await mkdir(runtimeRoot, { recursive: true }); runtimeRoot = await realpath(runtimeRoot); }
-  const env = options.home ? { ...process.env, CODEX_HOME: join(home, '.codex'), ZCODE_STORAGE_DIR: join(home, '.zcode'), CLAUDE_CONFIG_DIR: join(home, '.claude'), DSH_HOME: join(home, '.dsh'), AGENTMOUSE_HOME: join(home, '.agentmouse') } : process.env;
-  const native = options.mode === 'mcp' ? [] : agents.filter(name => ['codex', 'zcode'].includes(name));
-  const mcp = agents.filter(name => !native.includes(name));
-  const { installPlugins } = await import('./scripts/install-plugins.mjs');
+  const env = options.home ? { ...process.env, LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'), CODEX_HOME: join(home, '.codex'), ZCODE_STORAGE_DIR: join(home, '.zcode'), CLAUDE_CONFIG_DIR: join(home, '.claude'), DSH_HOME: join(home, '.dsh'), AGENTMOUSE_HOME: join(home, '.agentmouse') } : process.env;
+  const { installPlugins, findClient, syncClaudeDesktopMcp, syncClaudeCoworkPlugins, installDshBundle, findDshCli } = await import('./scripts/install-plugins.mjs');
+  const native = options.mode === 'mcp' ? [] : agents.filter(name => {
+    if (name === 'codex' || name === 'zcode') return true;
+    if (name === 'claude-code') { try { findClient('claude-code', env); return true; } catch { return false; } }
+    return false;
+  });
+  const dshProfile = options.profile || 'web';
+  const useDshBundle = options.mode !== 'mcp' && agents.includes('dsh') && !!findDshCli(env) && existsSync(join(env.DSH_HOME || join(home, '.dsh'), 'profiles', dshProfile, 'package.json'));
+  const mcp = agents.filter(name => !native.includes(name) && !(name === 'dsh' && useDshBundle));
   const plugins = await installPlugins({ agents: native, sourceRoot: root, runtimeRoot, home, dryRun: !!options.dryRun, env });
-  const connections = mcp.length ? await installAgents({ agents: mcp, sourceRoot: root, runtimeRoot, home, profile: options.profile || 'web', dryRun: !!options.dryRun, env }) : null;
+  const connections = mcp.length ? await installAgents({ agents: mcp, sourceRoot: root, runtimeRoot, home, profile: dshProfile, dryRun: !!options.dryRun, env }) : null;
+  if (useDshBundle) {
+    if (!options.dryRun && !native.length && !mcp.length) {
+      const { copyRuntime } = await import('./scripts/install-lib.mjs');
+      await copyRuntime(root, runtimeRoot);
+    }
+    const activeMcp = join(native.length ? join(runtimeRoot, 'plugin') : runtimeRoot, 'mcp-server.mjs');
+    const dshBundle = await installDshBundle({ sourceRoot: root, runtimeRoot, mcpEntryPath: activeMcp, version, profile: dshProfile, home, env, dryRun: !!options.dryRun });
+    if (dshBundle) plugins.push(dshBundle);
+  }
+  const claudeDesktopConfigs = agents.includes('claude-code')
+    ? await syncClaudeDesktopMcp({ mcpEntryPath: join(native.length ? join(runtimeRoot, 'plugin') : runtimeRoot, 'mcp-server.mjs'), home, env, dryRun: !!options.dryRun })
+    : [];
+  const claudeCoworkPlugins = agents.includes('claude-code') && options.mode !== 'mcp'
+    ? await syncClaudeCoworkPlugins({ sourceRoot: root, version, home, env, dryRun: !!options.dryRun })
+    : [];
   const { setupBrowserBridge, guidedBrowserInstall } = await import('./scripts/browser-setup.mjs');
   const browserSource = options.dryRun ? root : native.length ? join(runtimeRoot, 'plugin') : runtimeRoot;
   const browser = options.browser === 'none' ? null : await setupBrowserBridge({ sourceRoot: browserSource, home, env, dryRun: !!options.dryRun });
-  console.log(JSON.stringify({ plugins, connections, browser }, null, 2));
+  console.log(JSON.stringify({ plugins, connections, ...(claudeDesktopConfigs.length ? { claudeDesktopConfigs } : {}), ...(claudeCoworkPlugins.length ? { claudeCoworkPlugins } : {}), browser }, null, 2));
   if (browser && !options.dryRun) {
     let launchGuide = !!options.chromeGuide;
     if (!launchGuide && interactive) {
@@ -84,5 +105,6 @@ try {
       console.log('Tip: Double-click install-chrome-extension.cmd (or run `node agentmouse.mjs browser-install`) anytime for 5-second guided Chrome extension setup.');
     }
   }
-  console.log(options.dryRun ? 'Dry run: no settings or runtime files were changed.' : `Installed. Native plugins: ${native.join(', ') || 'none'}. MCP + skills only: ${mcp.join(', ') || 'none'}. Refresh/restart selected agents. An authorized task can enable input through pointer_open(allowInput=true).`);
+  const nativeList = plugins.map(p => p.agent);
+  console.log(options.dryRun ? 'Dry run: no settings or runtime files were changed.' : `Installed. Native plugins: ${nativeList.join(', ') || 'none'}. MCP + skills only: ${mcp.join(', ') || 'none'}. Refresh/restart selected agents. An authorized task can enable input through pointer_open(allowInput=true).`);
 } catch (error) { console.error('AgentMouse: ' + error.message); process.exitCode = 1; }

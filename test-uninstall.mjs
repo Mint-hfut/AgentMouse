@@ -67,8 +67,8 @@ try {
     if (exe === 'mock-codex' && args[1] === 'list') return JSON.stringify({ installed: [{ name: 'agentmouse', installed: true }] });
     if (exe === 'mock-zcode' && args[1] === 'list') return JSON.stringify([{ name: 'agentmouse', id: 'agentmouse@agentmouse' }]);
     if (exe === 'mock-zcode' && args[1] === 'marketplace' && args[2] === 'list') return JSON.stringify([{ id: 'agentmouse' }]);
-    if (exe === 'mock-claude' && args[1] === 'list') return '  > agentmouse@agentmouse';
-    if (exe === 'mock-claude' && args[1] === 'marketplace') return '  > agentmouse';
+    if (exe === 'mock-claude' && args[1] === 'list') return JSON.stringify([{ id: 'agentmouse@agentmouse', version: '0.8.1', enabled: true }]);
+    if (exe === 'mock-claude' && args[1] === 'marketplace' && args[2] === 'list') return JSON.stringify([{ name: 'agentmouse' }]);
     return '{}';
   };
 

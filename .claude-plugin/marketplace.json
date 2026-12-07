@@ -1,9 +1,10 @@
 {
   "name": "agentmouse",
   "owner": { "name": "Mint-hfut" },
+  "description": "Background Windows computer use with an independent Agent pointer.",
   "plugins": [{
     "name": "agentmouse",
-    "version": "0.8.1",
+    "version": "0.8.2",
     "description": "Background Windows computer use with an independent Agent pointer.",
     "source": "./"
   }]
