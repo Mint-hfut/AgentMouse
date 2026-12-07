@@ -66,7 +66,20 @@ static HWND WINAPI early_active(HWND w) {
     return original_active(w);
 }
 static HWND WINAPI early_focus(HWND w) {
-    if(protected_window(w)){focus_blocks++;SetLastError(ERROR_ACCESS_DENIED);return NULL;}
+    if(protected_window(w)){
+#ifdef AM_VIRTUAL_POINTER
+        HWND prev=virtual_focus?virtual_focus:target;
+        virtual_focus=w;
+        HWND root=GetAncestor(w,GA_ROOT),local=system_active?system_active():GetActiveWindow();
+        if(w&&root&&local==root)return original_focus(w);
+        focus_blocks++;
+        return prev;
+#else
+        HWND root=GetAncestor(w,GA_ROOT),local=GetActiveWindow();
+        if(w&&root&&local==root)return original_focus(w);
+        focus_blocks++;SetLastError(ERROR_ACCESS_DENIED);return NULL;
+#endif
+    }
     return original_focus(w);
 }
 static BOOL WINAPI early_position(HWND w,HWND after,int x,int y,int cx,int cy,UINT flags) {
@@ -104,7 +117,22 @@ static HWND WINAPI early_create(DWORD ex,LPCWSTR cls,LPCWSTR title,DWORD style,i
     suppress=active()&&control->scope&&!(style&WS_CHILD)&&(style&WS_VISIBLE);
 #endif
     HWND window=original_create(ex,cls,title,suppress?style&~WS_VISIBLE:style,x,y,width,height,parent,menu,instance,parameter);
-    if(window&&suppress)original_position(window,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    if(window&&suppress){
+        HWND after=HWND_BOTTOM;
+        /* Keep owned popups (e.g. Qt search dropdowns) directly above their owner while strictly behind the user's foreground. */
+        if(parent&&IsWindow(parent)){
+            HWND fg=NULL;
+#ifdef AM_VIRTUAL_POINTER
+            fg=system_foreground?system_foreground():GetForegroundWindow();
+#else
+            fg=GetForegroundWindow();
+#endif
+            HWND prev=GetWindow(parent,GW_HWNDPREV);
+            if(prev&&prev!=parent)after=prev;
+            else if(fg&&fg!=parent)after=fg;
+        }
+        original_position(window,after,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    }
     return window;
 }
 static BOOL install_early(void) {

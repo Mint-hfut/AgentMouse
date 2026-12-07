@@ -1,7 +1,7 @@
 import { BASE_URL, TOKEN } from './config.js';
 
 const attached = new Set(), held = new Map();
-const allowed = new Set(['Emulation.setFocusEmulationEnabled', 'Page.getLayoutMetrics', 'Page.captureScreenshot', 'Input.dispatchMouseEvent', 'Input.setInterceptDrags', 'Input.dispatchDragEvent', 'Input.cancelDragging']);
+const allowed = new Set(['Emulation.setFocusEmulationEnabled', 'Page.getLayoutMetrics', 'Page.captureScreenshot', 'Input.dispatchMouseEvent', 'Input.setInterceptDrags', 'Input.dispatchDragEvent', 'Input.cancelDragging', 'Input.insertText', 'Input.dispatchKeyEvent']);
 let connected = false, lastError = '', stopped = false, clientId;
 const delay = ms => new Promise(done => setTimeout(done, ms));
 async function http(path, body) {
@@ -23,7 +23,7 @@ async function releaseAll() {
 }
 chrome.debugger.onDetach.addListener(source => { attached.delete(source.tabId); held.delete(source.tabId); });
 chrome.debugger.onEvent.addListener((source, method, params) => { if (method === 'Input.dragIntercepted') http('/event', { tabId: source.tabId, method, params }).catch(error => { lastError = error.message; }); });
-setInterval(() => { for (const [tabId, state] of held) if (Date.now() - state.at > 3000) release(tabId).then(()=>http('/event',{tabId,method:'AgentMouse.leaseExpired',params:{released:true}})).catch(error => { lastError = error.message; }); }, 250);
+setInterval(() => { for (const [tabId, state] of held) if (Date.now() - state.at > 7000) release(tabId).then(()=>http('/event',{tabId,method:'AgentMouse.leaseExpired',params:{released:true}})).catch(error => { lastError = error.message; }); }, 250);
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
   if (message.type === 'status') { respond({ connected, stopped, attachedTabs: attached.size, lastError }); return; }

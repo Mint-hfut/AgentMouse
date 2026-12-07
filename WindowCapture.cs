@@ -11,7 +11,7 @@ using System.Threading;
 namespace AgentPointer {
 // Direct WinRT/D3D11 ABI keeps the .NET Framework build independent of Windows SDK/WinMD packages.
 internal static class WindowCapture {
-    internal const int SettleMilliseconds=1200;
+    internal const int SettleMilliseconds=60;
     [StructLayout(LayoutKind.Sequential)] private struct Size {internal int Width,Height;}
     [StructLayout(LayoutKind.Sequential)] private struct Texture {internal uint Width,Height,Mips,Array,Format,Samples,Quality,Usage,Bind,Access,Misc;}
     [StructLayout(LayoutKind.Sequential)] private struct Mapped {internal IntPtr Data;internal uint Pitch,Depth;}
@@ -58,15 +58,81 @@ internal static class WindowCapture {
     }
     private static readonly object helperLock=new object();
     private static Process helper;
-    internal static bool HelperActive {get{lock(helperLock)return helper!=null&&!helper.HasExited;}}
-    internal static object Capture(IntPtr window,Native.Rect outer){
+    private static readonly object daemonLock=new object();
+    private static Process daemon;
+    private static StreamWriter daemonIn;
+    private static StreamReader daemonOut;
+    private static volatile bool daemonBusy;
+    internal static bool HelperActive {get{lock(helperLock)return (helper!=null&&!helper.HasExited)||daemonBusy;}}
+    internal static object Capture(IntPtr window,Native.Rect outer,bool includeImage=true,bool runOcr=false,string ocrQuery="",int maxDimension=1280,string format="png",Native.Rect? crop=null){
         uint pid;Native.GetWindowThreadProcessId(window,out pid);
-        string request=Json.Write(new{windowId=window.ToInt64().ToString(),pid=pid,x=outer.Left,y=outer.Top,width=outer.Width,height=outer.Height});
-        var response=Json.Read(RunHelper("--capture-window "+"\""+request.Replace("\"","\\\"")+"\"",4500),32*1024*1024);
+        var req=new Dictionary<string,object>{{"windowId",window.ToInt64().ToString()},{"pid",(int)pid},{"x",outer.Left},{"y",outer.Top},{"width",outer.Width},{"height",outer.Height},{"includeImage",includeImage},{"ocr",runOcr},{"query",ocrQuery??""},{"maxDimension",maxDimension},{"format",format??"png"}};
+        if(crop.HasValue){req["cropX"]=crop.Value.Left;req["cropY"]=crop.Value.Top;req["cropW"]=crop.Value.Width;req["cropH"]=crop.Value.Height;}
+        string request=Json.Write(req);
+        var response=Json.Read(RequestDaemon(request,4500),32*1024*1024);
         if(!Json.Flag(response,"ok",false)){
             var error=response["error"] as Dictionary<string,object>;throw new Fault(Json.Text(error,"code","capture_unavailable"),Json.Text(error,"message","Capture helper failed."));
         }
         return new System.Web.Script.Serialization.JavaScriptSerializer{MaxJsonLength=32*1024*1024}.Deserialize<CaptureImage>(Json.Write(response["result"]));
+    }
+    private static void StopDaemonLocked(){
+        var p=daemon;daemon=null;daemonIn=null;daemonOut=null;daemonBusy=false;
+        if(p==null)return;
+        try{StopHelper(p);}finally{p.Dispose();}
+    }
+    private static string RequestDaemon(string jsonLine,int timeout){
+        lock(daemonLock){
+            try{
+                if(daemon==null||daemon.HasExited){
+                    StopDaemonLocked();
+                    var path=Path.Combine(Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location),"AgentMouse.Cli.exe");
+                    var process=new Process{StartInfo=new ProcessStartInfo(path,"--capture-daemon"){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=new System.Text.UTF8Encoding(false)}};
+                    process.Start();
+                    daemon=process;
+                    daemonIn=new StreamWriter(process.StandardInput.BaseStream,new System.Text.UTF8Encoding(false)){AutoFlush=true};
+                    daemonOut=process.StandardOutput;
+                    process.StandardError.ReadToEndAsync();
+                }
+                daemonBusy=true;
+                daemonIn.WriteLine(jsonLine);
+                var read=daemonOut.ReadLineAsync();
+                if(!read.Wait(timeout)){StopDaemonLocked();throw new Fault("capture_timeout","Window capture timed out; the isolated helper was stopped. No foreground fallback.");}
+                string line=read.GetAwaiter().GetResult();
+                if(string.IsNullOrWhiteSpace(line)){StopDaemonLocked();throw new Fault("capture_interrupted","Capture helper exited without an image; no input was sent.");}
+                return line;
+            }catch(Fault){throw;}
+            catch(Exception error){StopDaemonLocked();throw new Fault("capture_unavailable","Capture helper error: "+error.Message);}
+            finally{daemonBusy=false;}
+        }
+    }
+    internal static int RunDaemon(){
+        int code=0;Exception failure=null;
+        var worker=new Thread(delegate(){
+            int hr=RoInitialize(1);
+            IntPtr device=IntPtr.Zero,context=IntPtr.Zero,direct=IntPtr.Zero;
+            var owned=new List<IntPtr>();
+            try{
+                CreateDevice(out device,out context,out direct,owned);
+                string line;
+                while((line=Console.ReadLine())!=null){
+                    if(string.IsNullOrWhiteSpace(line))continue;
+                    try{
+                        var req=Json.Read(line);
+                        Console.WriteLine(Json.Write(new{ok=true,result=CaptureWithDevice(req,device,context,direct)}));
+                    }catch(Exception ex){
+                        var fault=ex as Fault;
+                        Console.WriteLine(Json.Write(new{ok=false,error=new{code=fault==null?"capture_unavailable":fault.Code,message=ex.Message}}));
+                    }
+                }
+            }catch(Exception ex){failure=ex;code=1;}
+            finally{
+                for(int i=owned.Count-1;i>=0;i--)Marshal.Release(owned[i]);
+                if(hr>=0)RoUninitialize();
+            }
+        }){IsBackground=true,Name="AgentMouse capture daemon"};
+        worker.SetApartmentState(ApartmentState.MTA);worker.Start();worker.Join();
+        if(failure!=null)throw failure;
+        return code;
     }
     internal static string RunHelper(string arguments,int timeout){
         var path=Path.Combine(Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location),"AgentMouse.Cli.exe");
@@ -92,35 +158,74 @@ internal static class WindowCapture {
         try{process.Kill();}catch(System.ComponentModel.Win32Exception){if(!process.HasExited)throw new Fault("capture_cleanup_failed","The capture helper could not be stopped; input remains paused.");}
         if(!process.WaitForExit(1000))throw new Fault("capture_cleanup_failed","The capture helper did not exit; input remains paused.");
     }
-    internal static void Reset(){lock(helperLock){if(helper!=null)StopHelper(helper);}}
+    internal static void Reset(){
+        lock(helperLock){if(helper!=null)StopHelper(helper);}
+        var p=daemon;if(p!=null)try{if(!p.HasExited)p.Kill();}catch(Exception){}
+        lock(daemonLock){StopDaemonLocked();}
+    }
+    private static void CreateDevice(out IntPtr device,out IntPtr context,out IntPtr direct,List<IntPtr> owned){
+        if(IntPtr.Size!=8||Marshal.SizeOf(typeof(Texture))!=44||Marshal.SizeOf(typeof(Mapped))!=16||Marshal.SizeOf(typeof(Size))!=8)throw new Fault("capture_unavailable","Unexpected x64 graphics ABI layout.");
+        Func<IntPtr,IntPtr> keep=delegate(IntPtr value){if(value==IntPtr.Zero)throw new Fault("capture_unavailable","A capture object was unavailable.");owned.Add(value);return value;};
+        int level;
+        int hr=D3D11CreateDevice(IntPtr.Zero,1,IntPtr.Zero,0x20,IntPtr.Zero,0,7,out device,out level,out context);
+        if(hr<0)hr=D3D11CreateDevice(IntPtr.Zero,5,IntPtr.Zero,0x20,IntPtr.Zero,0,7,out device,out level,out context);
+        Check(hr,"D3D11CreateDevice");keep(device);keep(context);
+        IntPtr protection=keep(Query(context,"9b7e4e00-342c-4106-a19f-4f2704f689f0"));Method<Protect>(protection,5)(protection,true);
+        IntPtr dxgi=keep(Query(device,"54ec77fa-1377-44e6-8c32-88fd5f44c84c")),inspectable;
+        Check(CreateDirect3D11DeviceFromDXGIDevice(dxgi,out inspectable),"CreateDirect3D11Device");keep(inspectable);
+        direct=keep(Query(inspectable,"a37624ab-8d5f-4650-9d3e-9eae3d9bc670"));
+    }
+    private sealed class CaptureOptions {
+        internal bool IncludeImage=true,RunOcr;
+        internal string Query="",Format="png";
+        internal int MaxDimension=1280;
+        internal Native.Rect? Crop;
+        internal static CaptureOptions Parse(Dictionary<string,object> r){
+            var o=new CaptureOptions{
+                IncludeImage=Json.Flag(r,"includeImage",true),
+                RunOcr=Json.Flag(r,"ocr",false),
+                Query=Json.Text(r,"query",""),
+                MaxDimension=Json.Number(r,"maxDimension",200,4096,1280),
+                Format=Json.Text(r,"format","png")
+            };
+            if(r.ContainsKey("cropW")){
+                int cx=Json.Number(r,"cropX",0,50000,0),cy=Json.Number(r,"cropY",0,50000,0);
+                int cw=Json.Number(r,"cropW",16,50000),ch=Json.Number(r,"cropH",16,50000);
+                o.Crop=new Native.Rect{Left=cx,Top=cy,Right=cx+cw,Bottom=cy+ch};
+            }
+            return o;
+        }
+    }
+    private static object CaptureWithDevice(Dictionary<string,object> request,IntPtr device,IntPtr context,IntPtr direct){
+        long id;if(!long.TryParse(Json.Text(request,"windowId",""),out id)||id<=0)throw new Fault("invalid_argument","An exact capture window is required.");
+        var window=new IntPtr(id);uint pid;Native.GetWindowThreadProcessId(window,out pid);
+        if(pid!=(uint)Json.Number(request,"pid",1,int.MaxValue)||!Native.IsWindowVisible(window)||Native.IsIconic(window))throw new Fault("window_changed","Capture target identity or visibility changed.");
+        DesktopInventory.RequireAutomationAllowed(pid);
+        Native.Rect outer;if(!Native.GetWindowRect(window,out outer)||outer.Left!=Json.Number(request,"x",-100000,100000)||outer.Top!=Json.Number(request,"y",-100000,100000)||outer.Width!=Json.Number(request,"width",1,50000)||outer.Height!=Json.Number(request,"height",1,50000))throw new Fault("window_changed","Capture target geometry changed.");
+        var opts=CaptureOptions.Parse(request);
+        using(var active=StartWithDevice(window,outer,device,context,direct))return ReadFrame(active,window,outer,opts);
+    }
     internal static object CaptureInProcess(Dictionary<string,object> request){
         long id;if(!long.TryParse(Json.Text(request,"windowId",""),out id)||id<=0)throw new Fault("invalid_argument","An exact capture window is required.");
         var window=new IntPtr(id);uint pid;Native.GetWindowThreadProcessId(window,out pid);
         if(pid!=(uint)Json.Number(request,"pid",1,int.MaxValue)||!Native.IsWindowVisible(window)||Native.IsIconic(window))throw new Fault("window_changed","Capture target identity or visibility changed.");
         DesktopInventory.RequireAutomationAllowed(pid);
         Native.Rect outer;if(!Native.GetWindowRect(window,out outer)||outer.Left!=Json.Number(request,"x",-100000,100000)||outer.Top!=Json.Number(request,"y",-100000,100000)||outer.Width!=Json.Number(request,"width",1,50000)||outer.Height!=Json.Number(request,"height",1,50000))throw new Fault("window_changed","Capture target geometry changed.");
+        var opts=CaptureOptions.Parse(request);
         var done=new TaskCompletionSource<object>();
         var worker=new Thread(delegate(){
             int hr=RoInitialize(1);
-            try{done.SetResult(Snapshot(window,outer));}catch(Exception error){done.SetException(error);}
+            try{done.SetResult(Snapshot(window,outer,opts));}catch(Exception error){done.SetException(error);}
             finally{if(hr>=0)RoUninitialize();}
         }){IsBackground=true,Name="AgentMouse isolated capture"};worker.SetApartmentState(ApartmentState.MTA);worker.Start();
         return done.Task.GetAwaiter().GetResult();
     }
-    private static Session Start(IntPtr window,Native.Rect outer){
-        var state=new Session{Window=window,Bounds=outer};
+    private static Session StartWithDevice(IntPtr window,Native.Rect outer,IntPtr device,IntPtr context,IntPtr direct){
+        var state=new Session{Window=window,Bounds=outer,Device=device,Context=context};
         Native.GetWindowThreadProcessId(window,out state.Pid);
-        if(IntPtr.Size!=8||Marshal.SizeOf(typeof(Texture))!=44||Marshal.SizeOf(typeof(Mapped))!=16||Marshal.SizeOf(typeof(Size))!=8)throw new Fault("capture_unavailable","Unexpected x64 graphics ABI layout.");
         Func<IntPtr,IntPtr> keep=delegate(IntPtr value){if(value==IntPtr.Zero)throw new Fault("capture_unavailable","A capture object was unavailable.");state.Owned.Add(value);return value;};
         try{
-            IntPtr device,context,pool,session;int level;
-            int hr=D3D11CreateDevice(IntPtr.Zero,1,IntPtr.Zero,0x20,IntPtr.Zero,0,7,out device,out level,out context);
-            if(hr<0)hr=D3D11CreateDevice(IntPtr.Zero,5,IntPtr.Zero,0x20,IntPtr.Zero,0,7,out device,out level,out context);
-            Check(hr,"D3D11CreateDevice");keep(device);keep(context);
-            IntPtr protection=keep(Query(context,"9b7e4e00-342c-4106-a19f-4f2704f689f0"));Method<Protect>(protection,5)(protection,true);
-            IntPtr dxgi=keep(Query(device,"54ec77fa-1377-44e6-8c32-88fd5f44c84c")),inspectable;
-            Check(CreateDirect3D11DeviceFromDXGIDevice(dxgi,out inspectable),"CreateDirect3D11Device");keep(inspectable);
-            IntPtr direct=keep(Query(inspectable,"a37624ab-8d5f-4650-9d3e-9eae3d9bc670"));
+            IntPtr pool,session;
             IntPtr itemFactory=keep(Factory("Windows.Graphics.Capture.GraphicsCaptureItem","3628e81b-3cac-4c60-b7f4-23ce0e0c3356")),item;
             Guid itemId=new Guid("79c3f95b-31f7-4ec2-a464-632ef5d30760");Check(Method<CreateItem>(itemFactory,3)(itemFactory,window,ref itemId,out item),"CreateForWindow");keep(item);
             Size size;Check(Method<GetSize>(item,7)(item,out size),"Capture item size");
@@ -130,23 +235,64 @@ internal static class WindowCapture {
             Check(Method<CreateSession>(pool,10)(pool,item,out session),"CreateCaptureSession");keep(session);state.CaptureSession=session;
             IntPtr cursor=IntPtr.Zero;Guid cursorId=new Guid("2c39ae40-7d2e-5044-804e-8b6799d4cf9e");
             if(Marshal.QueryInterface(session,ref cursorId,out cursor)>=0){keep(cursor);Check(Method<SetBoolean>(cursor,7)(cursor,false),"Disable captured cursor");}
+            // Hide the Windows 11 yellow capture border when supported (IGraphicsCaptureSession3).
+            IntPtr border=IntPtr.Zero;Guid borderId=new Guid("f2cdd966-22ae-5ea1-9596-392894480c25");
+            if(Marshal.QueryInterface(session,ref borderId,out border)>=0){keep(border);Method<SetBoolean>(border,7)(border,false);}
             Check(Method<Invoke>(session,6)(session),"StartCapture");
-            state.Device=device;state.Context=context;state.Pool=pool;state.CaptureSession=session;return state;
+            return state;
         }catch{state.Dispose();throw;}
     }
-    private static object Snapshot(IntPtr window,Native.Rect outer){
-        using(var active=Start(window,outer))return ReadFrame(active,window,outer);
+    private static Session Start(IntPtr window,Native.Rect outer){
+        var state=new Session{Window=window,Bounds=outer};
+        Native.GetWindowThreadProcessId(window,out state.Pid);
+        try{
+            IntPtr device,context,direct;CreateDevice(out device,out context,out direct,state.Owned);
+            IntPtr pool,session;
+            Func<IntPtr,IntPtr> keep=delegate(IntPtr value){if(value==IntPtr.Zero)throw new Fault("capture_unavailable","A capture object was unavailable.");state.Owned.Add(value);return value;};
+            IntPtr itemFactory=keep(Factory("Windows.Graphics.Capture.GraphicsCaptureItem","3628e81b-3cac-4c60-b7f4-23ce0e0c3356")),item;
+            Guid itemId=new Guid("79c3f95b-31f7-4ec2-a464-632ef5d30760");Check(Method<CreateItem>(itemFactory,3)(itemFactory,window,ref itemId,out item),"CreateForWindow");keep(item);
+            Size size;Check(Method<GetSize>(item,7)(item,out size),"Capture item size");
+            if(size.Width<=0||size.Height<=0||(long)size.Width*size.Height>32000000)throw new Fault("capture_unavailable","Invalid or oversized window capture.");
+            IntPtr factory=keep(Factory("Windows.Graphics.Capture.Direct3D11CaptureFramePool","589b103f-6bbc-5df5-a991-02e28b3b66d5"));
+            Check(Method<CreatePool>(factory,6)(factory,direct,87,2,size,out pool),"CreateFreeThreaded");keep(pool);state.Pool=pool;
+            Check(Method<CreateSession>(pool,10)(pool,item,out session),"CreateCaptureSession");keep(session);state.CaptureSession=session;
+            IntPtr cursor=IntPtr.Zero;Guid cursorId=new Guid("2c39ae40-7d2e-5044-804e-8b6799d4cf9e");
+            if(Marshal.QueryInterface(session,ref cursorId,out cursor)>=0){keep(cursor);Check(Method<SetBoolean>(cursor,7)(cursor,false),"Disable captured cursor");}
+            IntPtr border=IntPtr.Zero;Guid borderId=new Guid("f2cdd966-22ae-5ea1-9596-392894480c25");
+            if(Marshal.QueryInterface(session,ref borderId,out border)>=0){keep(border);Method<SetBoolean>(border,7)(border,false);}
+            Check(Method<Invoke>(session,6)(session),"StartCapture");
+            state.Device=device;state.Context=context;return state;
+        }catch{state.Dispose();throw;}
     }
-    private static object ReadFrame(Session active,IntPtr window,Native.Rect outer){
+    private static object Snapshot(IntPtr window,Native.Rect outer,CaptureOptions opts){
+        using(var active=Start(window,outer))return ReadFrame(active,window,outer,opts);
+    }
+    private static void SaveEncoded(Bitmap bmp,MemoryStream bytes,string format,out string mime){
+        if(string.Equals(format,"jpeg",StringComparison.OrdinalIgnoreCase)||string.Equals(format,"jpg",StringComparison.OrdinalIgnoreCase)){
+            mime="image/jpeg";
+            ImageCodecInfo jpeg=null;
+            foreach(var codec in ImageCodecInfo.GetImageEncoders())if(codec.FormatID==ImageFormat.Jpeg.Guid){jpeg=codec;break;}
+            if(jpeg!=null){
+                using(var ep=new EncoderParameters(1)){ep.Param[0]=new EncoderParameter(System.Drawing.Imaging.Encoder.Quality,82L);bmp.Save(bytes,jpeg,ep);return;}
+            }
+        }
+        mime="image/png";bmp.Save(bytes,ImageFormat.Png);
+    }
+    private static object ReadFrame(Session active,IntPtr window,Native.Rect outer,CaptureOptions opts){
         IntPtr pool=active.Pool,device=active.Device,context=active.Context,frame=active.Frame;bool changed=false;
         var owned=new List<IntPtr>();
         Func<IntPtr,IntPtr> keep=delegate(IntPtr value){if(value==IntPtr.Zero)throw new Fault("capture_unavailable","A frame object was unavailable.");owned.Add(value);return value;};
         try{
-            long start=InputTracker.Now;
+            long start=InputTracker.Now,firstFrameAt=0;int frames=0;
             while(InputTracker.Milliseconds(start)<2200){
                 IntPtr next;Check(Method<GetObject>(pool,7)(pool,out next),"TryGetNextFrame");
-                if(next!=IntPtr.Zero){if(frame!=IntPtr.Zero){Close(frame);Marshal.Release(frame);}active.Frame=frame=next;changed=true;}
-                if(frame!=IntPtr.Zero&&InputTracker.Milliseconds(start)>SettleMilliseconds)break;Thread.Sleep(8);
+                if(next!=IntPtr.Zero){
+                    if(frame!=IntPtr.Zero){Close(frame);Marshal.Release(frame);}
+                    active.Frame=frame=next;changed=true;frames++;
+                    if(firstFrameAt==0)firstFrameAt=InputTracker.Now;
+                }
+                if(frame!=IntPtr.Zero&&(frames>=2||InputTracker.Milliseconds(firstFrameAt)>=SettleMilliseconds))break;
+                Thread.Sleep(4);
             }
             if(frame==IntPtr.Zero)throw new Fault("capture_unavailable","Windows Graphics Capture produced no frame; the window was not activated.");
             IntPtr surface;Check(Method<GetObject>(frame,6)(frame,out surface),"Capture surface");keep(surface);
@@ -166,15 +312,51 @@ internal static class WindowCapture {
             Check(Method<MapResource>(context,14)(context,staging,0,1,0,out mapped),"Read capture pixels");
             try{
                 if(mapped.Data==IntPtr.Zero||mapped.Pitch<(uint)width*4)throw new Fault("capture_unavailable","Invalid mapped capture buffer.");
-                using(var bitmap=new Bitmap(width,height,PixelFormat.Format32bppArgb)){
-                    var bits=bitmap.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format32bppArgb);
-                    try{var row=new byte[checked(width*4)];for(int y=0;y<height;y++){Marshal.Copy(IntPtr.Add(mapped.Data,checked(y*(int)mapped.Pitch)),row,0,row.Length);Marshal.Copy(row,0,IntPtr.Add(bits.Scan0,y*bits.Stride),row.Length);}}finally{bitmap.UnlockBits(bits);}
-                    double scale=Math.Min(1,Math.Sqrt(4000000.0/((long)width*height)));int w=Math.Max(1,(int)(width*scale)),h=Math.Max(1,(int)(height*scale));
-                    using(var resized=new Bitmap(w,h))using(var graphics=Graphics.FromImage(resized))using(var bytes=new MemoryStream()){
-                        graphics.DrawImage(bitmap,new Rectangle(0,0,w,h));resized.Save(bytes,ImageFormat.Png);
-                        byte[] png=bytes.ToArray();string hash;using(var sha=System.Security.Cryptography.SHA256.Create())hash=BitConverter.ToString(sha.ComputeHash(png)).Replace("-","").ToLowerInvariant();
-                        return new CaptureImage{mimeType="image/png",data=Convert.ToBase64String(png),contentHash=hash,x=source.Left,y=source.Top,width=w,height=h,sourceWidth=width,sourceHeight=height,scaleX=(double)width/w,scaleY=(double)height/h,captureMethod="Windows.Graphics.Capture",frameTimestamp100ns=timestamp,frameChanged=changed};
+                using(var fullBitmap=new Bitmap(width,height,PixelFormat.Format32bppArgb)){
+                    var bits=fullBitmap.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format32bppArgb);
+                    byte[] hashSample;
+                    try{
+                        var row=new byte[checked(width*4)];
+                        using(var sha=System.Security.Cryptography.SHA256.Create()){
+                            int strideStep=Math.Max(1,height/64);
+                            for(int y=0;y<height;y++){
+                                Marshal.Copy(IntPtr.Add(mapped.Data,checked(y*(int)mapped.Pitch)),row,0,row.Length);
+                                Marshal.Copy(row,0,IntPtr.Add(bits.Scan0,y*bits.Stride),row.Length);
+                                if(y%strideStep==0)sha.TransformBlock(row,0,row.Length,null,0);
+                            }
+                            sha.TransformFinalBlock(new byte[0],0,0);
+                            hashSample=sha.Hash;
+                        }
+                    }finally{fullBitmap.UnlockBits(bits);}
+                    string rawHash=BitConverter.ToString(hashSample).Replace("-","").ToLowerInvariant();
+                    int cropX=0,cropY=0,cropW=width,cropH=height;
+                    if(opts.Crop.HasValue){
+                        var c=opts.Crop.Value;
+                        cropX=Math.Max(0,Math.Min(width-1,c.Left));cropY=Math.Max(0,Math.Min(height-1,c.Top));
+                        cropW=Math.Max(1,Math.Min(width-cropX,c.Width));cropH=Math.Max(1,Math.Min(height-cropY,c.Height));
                     }
+                    Bitmap targetBmp=fullBitmap;bool disposeTarget=false;
+                    if(cropX!=0||cropY!=0||cropW!=width||cropH!=height){
+                        targetBmp=fullBitmap.Clone(new Rectangle(cropX,cropY,cropW,cropH),PixelFormat.Format32bppArgb);disposeTarget=true;
+                    }
+                    try{
+                        int originX=source.Left+cropX,originY=source.Top+cropY;
+                        OcrOutput ocr=opts.RunOcr?Ocr.Recognize(targetBmp,originX,originY,opts.Query):null;
+                        if(!opts.IncludeImage){
+                            return new CaptureImage{mimeType=null,data=null,contentHash=rawHash,x=originX,y=originY,width=cropW,height=cropH,sourceWidth=cropW,sourceHeight=cropH,scaleX=1.0,scaleY=1.0,captureMethod="Windows.Graphics.Capture",frameTimestamp100ns=timestamp,frameChanged=changed,ocr=ocr};
+                        }
+                        double areaScale=Math.Min(1,Math.Sqrt(4000000.0/((long)cropW*cropH)));
+                        double dimScale=opts.MaxDimension>0?Math.Min(1,(double)opts.MaxDimension/Math.Max(cropW,cropH)):1;
+                        double scale=Math.Min(areaScale,dimScale);
+                        int w=Math.Max(1,(int)Math.Round(cropW*scale)),h=Math.Max(1,(int)Math.Round(cropH*scale));
+                        using(var bytes=new MemoryStream()){
+                            string mime;
+                            if(w==cropW&&h==cropH){SaveEncoded(targetBmp,bytes,opts.Format,out mime);}
+                            else{using(var resized=new Bitmap(w,h))using(var graphics=Graphics.FromImage(resized)){graphics.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;graphics.DrawImage(targetBmp,new Rectangle(0,0,w,h));SaveEncoded(resized,bytes,opts.Format,out mime);}}
+                            byte[] encoded=bytes.ToArray();string hash;using(var sha=System.Security.Cryptography.SHA256.Create())hash=BitConverter.ToString(sha.ComputeHash(encoded)).Replace("-","").ToLowerInvariant();
+                            return new CaptureImage{mimeType=mime,data=Convert.ToBase64String(encoded),contentHash=hash,x=originX,y=originY,width=w,height=h,sourceWidth=cropW,sourceHeight=cropH,scaleX=(double)cropW/w,scaleY=(double)cropH/h,captureMethod="Windows.Graphics.Capture",frameTimestamp100ns=timestamp,frameChanged=changed,ocr=ocr};
+                        }
+                    }finally{if(disposeTarget)targetBmp.Dispose();}
                 }
             }finally{Method<UnmapResource>(context,15)(context,staging,0);}
         }finally{

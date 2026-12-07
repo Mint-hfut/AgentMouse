@@ -14,7 +14,7 @@ lines.on('line', line => {
       if (Buffer.byteLength(line) > 128 * 1024) throw new Error('Request too large');
       const request = JSON.parse(line); id = request.id;
       if (closed) throw new Error('Background worker is closed');
-      if (['click','drag','move','scroll'].includes(request.method) || (request.method === 'observe' && request.capture === 'window') || (request.method==='open'&&request.allowInput===true)) owned = true;
+      if (['click','drag','move','hover','scroll','type','key','scroll_find'].includes(request.method) || (request.method === 'observe' && request.capture === 'window') || request.method === 'read_text' || (request.method==='open'&&request.allowInput===true)) owned = true;
       const result = await call(request);
       if(closed&&request.method==='open'&&request.allowInput===true){await call({method:'pause'});throw new Error('Session closed during enable; controller was paused.');}
       if (request.method === 'pause' && result.ok) owned = false;

@@ -1,0 +1,171 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Windows.Foundation;
+using Windows.Graphics.Imaging;
+using Windows.Media.Ocr;
+using Windows.Storage.Streams;
+
+namespace AgentPointer {
+internal sealed class OcrHit {
+    public string text;
+    public int x,y,left,top,width,height;
+    public bool fuzzy;
+}
+internal sealed class OcrOutput {
+    public string language;
+    public List<OcrHit> lines=new List<OcrHit>();
+    public List<OcrHit> matches=new List<OcrHit>();
+}
+/// <summary>Built-in Windows 10/11 local OCR (Windows.Media.Ocr). Runs in-process on raw BGRA pixels
+/// in ~40-80ms with zero cloud image tokens and full Chinese/English bounding boxes.</summary>
+internal static class Ocr {
+    private static OcrEngine engine;
+    private static bool initAttempted;
+    private static readonly object engineLock=new object();
+    private static OcrEngine GetEngine(){
+        lock(engineLock){
+            if(!initAttempted){
+                initAttempted=true;
+                try{
+                    engine=OcrEngine.TryCreateFromUserProfileLanguages();
+                    if(engine==null){
+                        var langs=OcrEngine.AvailableRecognizerLanguages;
+                        if(langs!=null&&langs.Count>0)engine=OcrEngine.TryCreateFromLanguage(langs[0]);
+                    }
+                }catch(Exception){engine=null;}
+            }
+            return engine;
+        }
+    }
+    internal static bool Available {get{return GetEngine()!=null;}}
+    private static string Normalize(string text){
+        if(string.IsNullOrEmpty(text))return "";
+        var sb=new StringBuilder(text.Length);
+        foreach(char c in text)if(!char.IsWhiteSpace(c))sb.Append(char.ToLowerInvariant(c));
+        return sb.ToString();
+    }
+    private static int EditDistance(string a,int aStart,int aLen,string b){
+        int n=aLen,m=b.Length;
+        var prev=new int[m+1];var curr=new int[m+1];
+        for(int j=0;j<=m;j++)prev[j]=j;
+        for(int i=1;i<=n;i++){
+            curr[0]=i;
+            for(int j=1;j<=m;j++){
+                int cost=a[aStart+i-1]==b[j-1]?0:1;
+                int del=prev[j]+1,ins=curr[j-1]+1,sub=prev[j-1]+cost;
+                curr[j]=del<ins?(del<sub?del:sub):(ins<sub?ins:sub);
+            }
+            var tmp=prev;prev=curr;curr=tmp;
+        }
+        return prev[m];
+    }
+    private static void AddSpanMatch(OcrOutput output,string lineText,IReadOnlyList<OcrWord> words,int[] wordStarts,int[] wordEnds,int startPos,int endPos,int originX,int originY,double invScale,bool fuzzy){
+        double mMinX=double.MaxValue,mMinY=double.MaxValue,mMaxX=double.MinValue,mMaxY=double.MinValue;
+        for(int i=0;i<words.Count;i++){
+            if(wordEnds[i]>startPos&&wordStarts[i]<endPos){
+                var wr=words[i].BoundingRect;
+                if(wr.X<mMinX)mMinX=wr.X;if(wr.Y<mMinY)mMinY=wr.Y;
+                if(wr.X+wr.Width>mMaxX)mMaxX=wr.X+wr.Width;if(wr.Y+wr.Height>mMaxY)mMaxY=wr.Y+wr.Height;
+            }
+        }
+        if(mMinX==double.MaxValue)return;
+        int ml=originX+(int)Math.Round(mMinX*invScale),mt=originY+(int)Math.Round(mMinY*invScale);
+        int mr=originX+(int)Math.Round(mMaxX*invScale),mb=originY+(int)Math.Round(mMaxY*invScale);
+        output.matches.Add(new OcrHit{text=lineText,left=ml,top=mt,width=Math.Max(1,mr-ml),height=Math.Max(1,mb-mt),x=(ml+mr)/2,y=(mt+mb)/2,fuzzy=fuzzy});
+    }
+    internal static OcrOutput Recognize(Bitmap bitmap,int originX,int originY,string query="",int maxLines=200){
+        var eng=GetEngine();
+        if(eng==null)throw new Fault("ocr_unavailable","系统未安装可用的 Windows OCR 语言包。");
+        int w=bitmap.Width,h=bitmap.Height;
+        // Windows.Media.Ocr is tuned for larger glyphs (~40px+); upscaling 1.5x-2x when under MaxImageDimension
+        // dramatically improves Chinese UI text accuracy (e.g. 14-26px WeChat labels).
+        int maxDim=(int)OcrEngine.MaxImageDimension;
+        double scale=1.0;
+        Bitmap source=bitmap;bool disposeSource=false;
+        if(maxDim>0&&(w>maxDim||h>maxDim)){
+            scale=Math.Min((double)maxDim/w,(double)maxDim/h);
+        }else if(maxDim>0){
+            double up=Math.Min(2.0,Math.Min((double)maxDim/w,(double)maxDim/h));
+            if(up>=1.25)scale=up;
+        }
+        if(Math.Abs(scale-1.0)>0.01){
+            int sw=Math.Max(1,(int)Math.Round(w*scale)),sh=Math.Max(1,(int)Math.Round(h*scale));
+            source=new Bitmap(sw,sh,PixelFormat.Format32bppArgb);disposeSource=true;
+            using(var g=Graphics.FromImage(source)){g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;g.DrawImage(bitmap,new Rectangle(0,0,sw,sh));}
+            w=sw;h=sh;
+        }
+        try{
+            var pixels=new byte[checked(w*h*4)];
+            var bits=source.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+            try{
+                for(int y=0;y<h;y++)Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),pixels,y*w*4,w*4);
+            }finally{source.UnlockBits(bits);}
+            double invScale=1.0/scale;
+            string needle=Normalize(query);
+            var output=new OcrOutput{language=eng.RecognizerLanguage!=null?eng.RecognizerLanguage.LanguageTag:""};
+            IBuffer buffer;
+            using(var writer=new DataWriter()){
+                writer.WriteBytes(pixels);
+                buffer=writer.DetachBuffer();
+            }
+            using(var soft=SoftwareBitmap.CreateCopyFromBuffer(buffer,BitmapPixelFormat.Bgra8,w,h,BitmapAlphaMode.Ignore)){
+                var op=eng.RecognizeAsync(soft);
+                using(var done=new ManualResetEventSlim()){
+                    op.Completed=(info,status)=>done.Set();
+                    if(op.Status==AsyncStatus.Started&&!done.Wait(5000))throw new Fault("ocr_timeout","本地 OCR 识别超时。");
+                }
+                var result=op.GetResults();
+                foreach(var line in result.Lines){
+                    var words=line.Words;
+                    if(words==null||words.Count==0)continue;
+                    double minX=double.MaxValue,minY=double.MaxValue,maxX=double.MinValue,maxY=double.MinValue;
+                    var joined=new StringBuilder();
+                    var wordStarts=new int[words.Count];
+                    var wordEnds=new int[words.Count];
+                    for(int i=0;i<words.Count;i++){
+                        var wr=words[i].BoundingRect;
+                        if(wr.X<minX)minX=wr.X;if(wr.Y<minY)minY=wr.Y;
+                        if(wr.X+wr.Width>maxX)maxX=wr.X+wr.Width;if(wr.Y+wr.Height>maxY)maxY=wr.Y+wr.Height;
+                        wordStarts[i]=joined.Length;
+                        string nw=Normalize(words[i].Text);
+                        joined.Append(nw);
+                        wordEnds[i]=joined.Length;
+                    }
+                    int l=originX+(int)Math.Round(minX*invScale),t=originY+(int)Math.Round(minY*invScale);
+                    int r=originX+(int)Math.Round(maxX*invScale),b=originY+(int)Math.Round(maxY*invScale);
+                    var hit=new OcrHit{text=line.Text,left=l,top=t,width=Math.Max(1,r-l),height=Math.Max(1,b-t),x=(l+r)/2,y=(t+b)/2};
+                    if(string.IsNullOrEmpty(needle)&&output.lines.Count<maxLines)output.lines.Add(hit);
+                    if(!string.IsNullOrEmpty(needle)){
+                        string hay=joined.ToString();
+                        int pos=hay.IndexOf(needle,StringComparison.Ordinal);
+                        bool exactFound=false;
+                        while(pos>=0){
+                            exactFound=true;
+                            AddSpanMatch(output,line.Text,words,wordStarts,wordEnds,pos,pos+needle.Length,originX,originY,invScale,false);
+                            pos=hay.IndexOf(needle,pos+1,StringComparison.Ordinal);
+                        }
+                        // Tolerate 1 OCR character drop/substitution for queries of length >= 4 (common on small CJK UI fonts).
+                        if(!exactFound&&needle.Length>=4&&hay.Length>=needle.Length-1){
+                            int bestDist=int.MaxValue,bestStart=-1,bestLen=0;
+                            int maxDist=needle.Length>=7?2:1;
+                            for(int len=Math.Max(1,needle.Length-1);len<=Math.Min(hay.Length,needle.Length+1);len++){
+                                for(int s=0;s+len<=hay.Length;s++){
+                                    int d=EditDistance(hay,s,len,needle);
+                                    if(d<=maxDist&&d<bestDist){bestDist=d;bestStart=s;bestLen=len;}
+                                }
+                            }
+                            if(bestStart>=0)AddSpanMatch(output,line.Text,words,wordStarts,wordEnds,bestStart,bestStart+bestLen,originX,originY,invScale,true);
+                        }
+                    }
+                }
+            }
+            return output;
+        }finally{if(disposeSource)source.Dispose();}
+    }
+}
+}

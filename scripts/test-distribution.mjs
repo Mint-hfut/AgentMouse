@@ -25,7 +25,7 @@ try {
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [join(activeRoot, 'mcp-server.mjs')], cwd: temp, stderr: 'pipe' }));
     assert.equal(client.getServerVersion().name, 'agentmouse');
-    assert.equal((await client.listTools()).tools.length, 11);
+    assert.equal((await client.listTools()).tools.length, 15);
   } finally { await client.close(); }
   console.log(`PASS distribution: ${native ? 'real Codex/ZCode native plugins' : 'five MCP layouts'} in isolated homes, repeat install, relocated runtime doctor, native checks and official MCP SDK`);
 } finally {

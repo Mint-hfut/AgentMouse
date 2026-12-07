@@ -12,7 +12,7 @@ try {
   await writeFile(join(temporary, 'sample.txt'), 'fusion-file-read-fixture');
   await client.connect(new StdioClientTransport({ command: process.execPath, args: ['fusion-entry.mjs'], cwd: resolve('.'), stderr: 'pipe' }));
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 26);
+  assert.equal(tools.length, 27);
   assert.ok(!tools.some(tool=>tool.name==='PowerShell'));
   assert.equal(tools.find(tool=>tool.name==='Snapshot').inputSchema.properties.use_ui_tree.default,false);
   assert.equal(tools.find(tool=>tool.name==='pointer_open').inputSchema.properties.allow_input.default,false);

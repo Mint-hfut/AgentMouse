@@ -15,6 +15,11 @@ static BOOL (WINAPI *system_cursor_info)(PCURSORINFO);
 static UINT (WINAPI *system_send_input)(UINT,LPINPUT,int);
 static void (WINAPI *system_keyboard_event)(BYTE,BYTE,DWORD,ULONG_PTR);
 static void (WINAPI *system_mouse_event)(DWORD,DWORD,DWORD,DWORD,ULONG_PTR);
+static BOOL (WINAPI *system_track_mouse)(LPTRACKMOUSEEVENT);
+static BOOL (WINAPI *system_translate_message)(const MSG*);
+#define TRACKED_HOVER_LIMIT 8
+static __thread HWND tracked_hover[TRACKED_HOVER_LIMIT];
+static __thread DWORD tracked_hover_flags[TRACKED_HOVER_LIMIT];
 static __thread LONG pointer_sequence;
 static __thread DWORD pointer_buttons;
 static __thread POINT pointer_position;
@@ -60,11 +65,25 @@ static DWORD WINAPI virtual_message_position(void){
     }
     return system_message_position();
 }
+static BOOL keys_override(void){
+    POINT position;DWORD buttons;
+    return active()&&control&&(control->keys_enabled||pointer_state(&position,&buttons));
+}
+static SHORT modifier_state(int key){
+    LONG mask=control->modifiers;
+    switch(key){
+    case VK_SHIFT:case VK_LSHIFT:return (mask&1)?(SHORT)0x8000:0;
+    case VK_CONTROL:case VK_LCONTROL:return (mask&2)?(SHORT)0x8000:0;
+    case VK_MENU:case VK_LMENU:return (mask&4)?(SHORT)0x8000:0;
+    case VK_LWIN:return (mask&8)?(SHORT)0x8000:0;
+    default:return 0;
+    }
+}
 static SHORT virtual_button_state(int key,BOOL asynchronous){
     POINT position;DWORD buttons;
-    if((key==VK_SHIFT||key==VK_CONTROL||key==VK_MENU||key==VK_LSHIFT||key==VK_RSHIFT||key==VK_LCONTROL||key==VK_RCONTROL||key==VK_LMENU||key==VK_RMENU||key==VK_LWIN||key==VK_RWIN)&&pointer_state(&position,&buttons))return 0;
-    if((key==VK_LBUTTON||key==VK_RBUTTON||key==VK_MBUTTON)&&pointer_state(&position,&buttons)){
-        DWORD mask=key==VK_LBUTTON?1:key==VK_RBUTTON?2:4;
+    if((key==VK_SHIFT||key==VK_CONTROL||key==VK_MENU||key==VK_LSHIFT||key==VK_RSHIFT||key==VK_LCONTROL||key==VK_RCONTROL||key==VK_LMENU||key==VK_RMENU||key==VK_LWIN||key==VK_RWIN)&&keys_override())return modifier_state(key);
+    if((key==VK_LBUTTON||key==VK_RBUTTON||key==VK_MBUTTON||key==VK_XBUTTON1||key==VK_XBUTTON2)&&pointer_state(&position,&buttons)){
+        DWORD mask=key==VK_LBUTTON?1:key==VK_RBUTTON?2:key==VK_MBUTTON?4:key==VK_XBUTTON1?8:16;
         return (buttons&mask)?(SHORT)0x8000:0;
     }
     return asynchronous?system_async_key_state(key):system_key_state(key);
@@ -75,10 +94,46 @@ static BOOL WINAPI virtual_keyboard_state(PBYTE keys){
     BOOL result=system_keyboard_state(keys);POINT position;DWORD buttons;
     if(result&&keys&&pointer_state(&position,&buttons)){
         keys[VK_LBUTTON]=(buttons&1)?0x80:0;keys[VK_RBUTTON]=(buttons&2)?0x80:0;keys[VK_MBUTTON]=(buttons&4)?0x80:0;
+        keys[VK_XBUTTON1]=(buttons&8)?0x80:0;keys[VK_XBUTTON2]=(buttons&16)?0x80:0;
+    }
+    if(result&&keys&&keys_override()){
         const int modifiers[]={VK_SHIFT,VK_CONTROL,VK_MENU,VK_LSHIFT,VK_RSHIFT,VK_LCONTROL,VK_RCONTROL,VK_LMENU,VK_RMENU,VK_LWIN,VK_RWIN};
-        for(UINT i=0;i<sizeof(modifiers)/sizeof(modifiers[0]);i++)keys[modifiers[i]]=0;
+        for(UINT i=0;i<sizeof(modifiers)/sizeof(modifiers[0]);i++)keys[modifiers[i]]=modifier_state(modifiers[i])?0x80:0;
     }
     return result;
+}
+/* A real cursor elsewhere would post WM_MOUSELEAVE at once and erase virtual hover; defer it until protection ends. */
+static BOOL WINAPI virtual_track_mouse(LPTRACKMOUSEEVENT event){
+    POINT position;DWORD buttons;
+    if(event&&event->cbSize>=sizeof(TRACKMOUSEEVENT)&&!(event->dwFlags&(TME_CANCEL|TME_QUERY))&&(event->dwFlags&TME_LEAVE)&&pointer_state(&position,&buttons)){
+        UINT slot=TRACKED_HOVER_LIMIT;
+        for(UINT i=0;i<TRACKED_HOVER_LIMIT;i++){if(tracked_hover[i]==event->hwndTrack){slot=i;break;}if(!tracked_hover[i]&&slot==TRACKED_HOVER_LIMIT)slot=i;}
+        if(slot<TRACKED_HOVER_LIMIT){tracked_hover[slot]=event->hwndTrack;tracked_hover_flags[slot]=event->dwFlags;return TRUE;}
+    }
+    return system_track_mouse(event);
+}
+static BOOL WINAPI virtual_translate_message(const MSG *msg){
+    if(msg&&(msg->message==WM_KEYDOWN||msg->message==WM_SYSKEYDOWN)&&keys_override()&&(control->modifiers&(2|4|8)))return FALSE;
+    return system_translate_message(msg);
+}
+/* While an agent action is in flight, let the target thread see itself as active/focused without touching OS foreground. */
+static HWND WINAPI virtual_get_foreground(void){
+    if(active()&&target)return target;
+    return system_foreground();
+}
+static HWND WINAPI virtual_get_active(void){
+    if(active()&&target)return target;
+    return system_active();
+}
+static HWND WINAPI virtual_get_focus(void){
+    if(active()&&target)return virtual_focus?virtual_focus:target;
+    return system_focus();
+}
+static void release_tracked_hover(void){
+    for(UINT i=0;i<TRACKED_HOVER_LIMIT;i++){
+        if(tracked_hover[i]&&IsWindow(tracked_hover[i]))PostMessageW(tracked_hover[i],(tracked_hover_flags[i]&TME_NONCLIENT)?WM_NCMOUSELEAVE:WM_MOUSELEAVE,0,0);
+        tracked_hover[i]=NULL;tracked_hover_flags[i]=0;
+    }
 }
 typedef struct {POINT point;HWND found;} HIT_CONTEXT;
 static BOOL CALLBACK pointer_window(HWND window,LPARAM parameter){
@@ -178,6 +233,11 @@ static BOOL install_pointer_hooks(void){
     POINTER_HOOK("SendInput",guarded_send_input,system_send_input);
     POINTER_HOOK("keybd_event",guarded_keyboard_event,system_keyboard_event);
     POINTER_HOOK("mouse_event",guarded_mouse_event,system_mouse_event);
+    POINTER_HOOK("TrackMouseEvent",virtual_track_mouse,system_track_mouse);
+    POINTER_HOOK("TranslateMessage",virtual_translate_message,system_translate_message);
+    POINTER_HOOK("GetForegroundWindow",virtual_get_foreground,system_foreground);
+    POINTER_HOOK("GetActiveWindow",virtual_get_active,system_active);
+    POINTER_HOOK("GetFocus",virtual_get_focus,system_focus);
 #undef POINTER_HOOK
     return TRUE;
 }

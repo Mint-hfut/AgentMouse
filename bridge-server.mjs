@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { BrowserPointer } from './browser-pointer.mjs';
 
-const allowed = new Set(['Emulation.setFocusEmulationEnabled', 'Page.getLayoutMetrics', 'Page.captureScreenshot', 'Input.dispatchMouseEvent', 'Input.setInterceptDrags', 'Input.dispatchDragEvent', 'Input.cancelDragging']);
+const allowed = new Set(['Emulation.setFocusEmulationEnabled', 'Page.getLayoutMetrics', 'Page.captureScreenshot', 'Input.dispatchMouseEvent', 'Input.setInterceptDrags', 'Input.dispatchDragEvent', 'Input.cancelDragging', 'Input.insertText', 'Input.dispatchKeyEvent']);
 const failure = (code, message) => Object.assign(new Error(message), { code });
 export function createBrowserBridge({ token, extensionId, checkPermission, pauseController = async () => {}, version = '0.6.0' }) {
   if (!/^[a-f0-9]{64}$/.test(token) || !/^[a-p]{32}$/.test(extensionId)) throw new Error('Invalid bridge pairing configuration.');
@@ -37,7 +37,7 @@ export function createBrowserBridge({ token, extensionId, checkPermission, pause
     if (busy) throw failure('input_busy', 'Another browser gesture is active. Use one controlling agent at a time.');
     const target = pointer(body.tabId);
     if (body.method === 'observe') return target.observe('browser:' + body.tabId);
-    if (!['click', 'drag', 'scroll', 'move'].includes(body.method)) throw failure('unsupported', 'Unsupported browser bridge method.');
+    if (!['click', 'drag', 'scroll', 'move', 'hover', 'type', 'key'].includes(body.method)) throw failure('unsupported', 'Unsupported browser bridge method.');
     busy = true;
     response.once('close', () => { if (!response.writableEnded) target.pause().catch(() => {}); });
     try { return await target.act(body); } finally { busy = false; }

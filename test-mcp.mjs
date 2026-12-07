@@ -19,7 +19,7 @@ const ask = (method, params) => handler({ jsonrpc: '2.0', id: ++id, method, para
 assert.equal((await ask('tools/list')).error.code, -32000);
 assert.equal((await ask('initialize', { protocolVersion: '2025-06-18' })).result.protocolVersion, '2025-06-18');
 assert.equal(await handler({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
-assert.equal((await ask('tools/list')).result.tools.length, 11);
+assert.equal((await ask('tools/list')).result.tools.length, 15);
 assert.equal((await ask('tools/call', { name: 'pointer_click', arguments: { x: 1, y: 2 } })).error.code, -32602);
 assert.equal((await ask('tools/call', { name: 'pointer_move', arguments: { x: 1.5, y: 2 } })).error.code, -32602);
 assert.equal((await ask('tools/call', { name: 'pointer_move', arguments: { x: 1, y: 2, arm: true } })).error.code, -32602);
@@ -89,7 +89,7 @@ function live(method, params) {
 }
 try {
   assert.equal((await live('initialize', { protocolVersion: '2025-06-18' })).result.serverInfo.name, 'agentmouse');
-  assert.equal((await live('tools/list')).result.tools.length, 11);
+  assert.equal((await live('tools/list')).result.tools.length, 15);
   if (process.argv.includes('--live')) {
     const status = await live('tools/call', { name: 'pointer_status' });
     assert.equal(status.result.isError, undefined);

@@ -67,6 +67,7 @@ internal sealed class Observation {
     internal long FrameTimestamp;
     internal string ImageHash;
     internal string RelatedWindows;
+    internal int Uses;
 }
 internal sealed class CaptureImage {
     public string mimeType,data,captureMethod,contentHash;
@@ -74,6 +75,7 @@ internal sealed class CaptureImage {
     public double scaleX,scaleY;
     public long frameTimestamp100ns;
     public bool frameChanged;
+    public OcrOutput ocr;
 }
 internal sealed class ObservedWindow {
     internal IntPtr Handle;
@@ -82,6 +84,7 @@ internal sealed class ObservedWindow {
     internal bool Explicit;
 }
 internal sealed class InputTracker {
+    private static readonly int[] PhysicalButtons={1,2,4,5,6};
     private long last;
     private int sequence;
     private readonly object pointerLock=new object();
@@ -112,11 +115,19 @@ internal sealed class InputTracker {
             } else if(h.type==1&&size>=header+16)Mark();
         }finally{Marshal.FreeHGlobal(data);}
     }
+    internal static bool AnyMouseButtonDown(){
+        foreach(int b in PhysicalButtons)if((Native.GetAsyncKeyState(b)&0x8000)!=0)return true;
+        return false;
+    }
+    private static bool StandardKey(int key){
+        return (key>=0x08&&key<=0x09)||key==0x0D||(key>=0x10&&key<=0x12)||key==0x1B||(key>=0x20&&key<=0x2E)||(key>=0x30&&key<=0x5D)||(key>=0x60&&key<=0x87)||(key>=0xA0&&key<=0xA5)||(key>=0xBA&&key<=0xDF);
+    }
     internal bool Busy(){
         Native.Point p;if(Native.GetCursorPos(out p))TrackPointer(p);
         if(Last!=0&&Milliseconds(Last)<650)return true;
-        // Key-up may predate startup; query held keys without recording their contents.
-        for(int key=1;key<255;key++)if((Native.GetAsyncKeyState(key)&0x8000)!=0)return true;
+        if(AnyMouseButtonDown())return true;
+        // Check standard keyboard VKs only; unassigned/OEM virtual keys can stay latched on some drivers.
+        for(int key=0x08;key<=0xDF;key++)if(StandardKey(key)&&(Native.GetAsyncKeyState(key)&0x8000)!=0)return true;
         return false;
     }
 }
@@ -144,7 +155,90 @@ internal sealed class TouchBackend {
     internal void Up(){if(!Active)return;Frame(Last,Native.UP);Active=false;}
     internal void Cancel(){if(!Active)return;Frame(Last,Native.CANCELED|Native.UP);Active=false;}
 }
+internal struct GestureSample { public double T; public Native.Point P; }
+/// <summary>Pointer trajectories. Humanized paths use a minimum-jerk speed profile, smooth lateral tremor,
+/// a small overshoot with correction and irregular 7-16 ms sampling, like a real hand on a mouse.</summary>
+internal static class Motion {
+    internal static double MinJerk(double x){return x*x*x*(10-15*x+6*x*x);}
+    private static double Clamp(double v,double lo,double hi){return v<lo?lo:v>hi?hi:v;}
+    internal static List<GestureSample> Trajectory(List<Native.Point> path,int duration,bool humanize,Random rng){
+        var pts=new List<double[]>();
+        foreach(var p in path)if(pts.Count==0||pts[pts.Count-1][0]!=p.X||pts[pts.Count-1][1]!=p.Y)pts.Add(new double[]{p.X,p.Y});
+        if(pts.Count==1)pts.Add(new double[]{pts[0][0],pts[0][1]});
+        if(humanize&&pts.Count>=2){
+            var a=pts[pts.Count-2];var b=pts[pts.Count-1];double dx=b[0]-a[0],dy=b[1]-a[1],len=Math.Sqrt(dx*dx+dy*dy);
+            if(len>=40){double over=Math.Min(9,2+len*0.025)*(0.6+rng.NextDouble()*0.7);pts.Insert(pts.Count-1,new double[]{b[0]+dx/len*over,b[1]+dy/len*over+(rng.NextDouble()-0.5)*2});}
+        }
+        var cumulative=new double[pts.Count];
+        for(int i=1;i<pts.Count;i++){double dx=pts[i][0]-pts[i-1][0],dy=pts[i][1]-pts[i-1][1];cumulative[i]=cumulative[i-1]+Math.Sqrt(dx*dx+dy*dy);}
+        double total=cumulative[pts.Count-1];
+        double amp=humanize?Math.Min(1.8,0.35+total*0.004):0,f1=1+rng.NextDouble()*1.5,f2=2.5+rng.NextDouble()*2,p1=rng.NextDouble()*6.283,p2=rng.NextDouble()*6.283;
+        var samples=new List<GestureSample>();double t=0;Native.Point previous=new Native.Point(int.MinValue,int.MinValue);
+        while(true){
+            double frac=duration<=0?1:Math.Min(1,t/duration),s=humanize?MinJerk(frac):frac,d=s*total;
+            int seg=1;while(seg<pts.Count-1&&cumulative[seg]<d)seg++;
+            double length=cumulative[seg]-cumulative[seg-1],u=length<=0?1:(d-cumulative[seg-1])/length;
+            double x=pts[seg-1][0]+(pts[seg][0]-pts[seg-1][0])*u,y=pts[seg-1][1]+(pts[seg][1]-pts[seg-1][1])*u;
+            if(humanize&&length>0){
+                double ux=(pts[seg][0]-pts[seg-1][0])/length,uy=(pts[seg][1]-pts[seg-1][1])/length;
+                double n=amp*Math.Sin(Math.PI*frac)*(0.7*Math.Sin(f1*frac*6.283+p1)+0.3*Math.Sin(f2*frac*6.283+p2));
+                x+=-uy*n;y+=ux*n;
+            }
+            var point=frac>=1?path[path.Count-1]:new Native.Point((int)Math.Round(x),(int)Math.Round(y));
+            if(point.X!=previous.X||point.Y!=previous.Y||frac>=1){samples.Add(new GestureSample{T=t,P=point});previous=point;}
+            if(frac>=1)break;
+            t+=humanize?7+rng.NextDouble()*9:12;
+        }
+        return samples;
+    }
+    /// <summary>A short approach from a nearby point, so targets receive hover moves before a press.</summary>
+    internal static List<Native.Point> Approach(Native.Point to,Native.Rect bounds,Random rng){
+        var result=new List<Native.Point>();
+        if(bounds.Width<12||bounds.Height<12)return result;
+        double angle=rng.NextDouble()*Math.PI*2,distance=24+rng.NextDouble()*48;
+        double sx=Clamp(to.X+Math.Cos(angle)*distance,bounds.Left+2,bounds.Right-3),sy=Clamp(to.Y+Math.Sin(angle)*distance,bounds.Top+2,bounds.Bottom-3);
+        int steps=3+rng.Next(3);
+        for(int i=0;i<steps;i++){double f=MinJerk((double)i/steps);result.Add(new Native.Point((int)Math.Round(sx+(to.X-sx)*f),(int)Math.Round(sy+(to.Y-sy)*f)));}
+        return result;
+    }
+}
+/// <summary>Activation protection kept across consecutive actions on one target; hooks stay attached while
+/// protection itself is toggled on only while an agent action is in flight so the user is never blocked between actions.</summary>
+internal sealed class GuardSession : IDisposable {
+    internal IntPtr Target;internal uint Pid;internal ActivationGuard Main;
+    internal List<ActivationGuard> Companions=new List<ActivationGuard>();
+    internal long LastUsed;
+    internal bool FocusActivated;
+    internal IntPtr LastVirtualFocus;
+    internal void BeginAction(){Main.SetProtecting(true);foreach(var c in Companions)c.SetProtecting(true);LastUsed=InputTracker.Now;}
+    internal void EndAction(){if(Main!=null)Main.SetProtecting(false);foreach(var c in Companions)c.SetProtecting(false);LastUsed=InputTracker.Now;}
+    internal void Renew(){Main.Renew();foreach(var c in Companions)c.Renew();LastUsed=InputTracker.Now;}
+    internal void SetModifiers(int mask){Main.SetModifiers(mask);}
+    /// <summary>Synthesizes WM_ACTIVATE/WM_SETFOCUS directly to the background window while protection is active.
+    /// OS foreground and user keyboard focus stay untouched, while Qt/Win32 controls fire focusInEvent and accept Enter/shortcuts.</summary>
+    internal void EnsureVirtualFocus(IntPtr receiver){
+        if(Main==null||receiver==IntPtr.Zero)return;
+        Main.SetVirtualFocus(receiver);
+        if(Native.GetForegroundWindow()==Target)return;
+        UIntPtr unused;
+        if(!FocusActivated){
+            Native.SendMessageTimeout(Target,Native.ACTIVATE,new UIntPtr(1),IntPtr.Zero,2,200,out unused);
+            FocusActivated=true;
+        }
+        if(LastVirtualFocus!=receiver){
+            Native.SendMessageTimeout(receiver,Native.SETFOCUS,UIntPtr.Zero,IntPtr.Zero,2,200,out unused);
+            LastVirtualFocus=receiver;
+        }
+    }
+    public void Dispose(){foreach(var c in Companions)c.Dispose();Companions.Clear();if(Main!=null)Main.Dispose();Main=null;FocusActivated=false;LastVirtualFocus=IntPtr.Zero;}
+}
+internal sealed class KeyStroke { internal uint Vk; internal int Modifiers; internal char Char; }
 internal sealed class Engine {
+    internal const string Version="0.8.0-beta.2";
+    internal const int GuardIdleMilliseconds=15000;
+    internal const int ObservationValidMs=60000;
+    internal static int FlushTimeoutMs=3000;
+    internal static readonly string[] Buttons={"left","right","middle","x1","x2"};
     internal readonly InputTracker Human=new InputTracker();
     internal readonly TouchBackend Touch=new TouchBackend();
     private readonly object sync=new object();
@@ -152,11 +246,21 @@ internal sealed class Engine {
     private Observation observation;
     private readonly Dictionary<IntPtr,Tuple<uint,long,string>> actionFrames=new Dictionary<IntPtr,Tuple<uint,long,string>>();
     private readonly Dictionary<IntPtr,string> actionWindows=new Dictionary<IntPtr,string>();
+    private readonly Dictionary<IntPtr,Tuple<string,Native.Point>> actionPoints=new Dictionary<IntPtr,Tuple<string,Native.Point>>();
     private readonly Dictionary<IntPtr,Tuple<uint,string>> captureHashes=new Dictionary<IntPtr,Tuple<uint,string>>();
+    private readonly Dictionary<IntPtr,IntPtr> keyboardReceivers=new Dictionary<IntPtr,IntPtr>();
+    private readonly Random random=new Random();
     private Task<object> windowCapture;
-    internal volatile bool Armed,Stopped;
+    private GuardSession guards;
+    private volatile bool guardsStale;
+    private IntPtr heldReceiver;
+    private readonly System.Threading.Timer guardReaper;
+    internal volatile bool Armed,Stopped,Busy;
     internal volatile bool InputMonitoringReady;
     internal volatile bool MessageButtonHeld;
+    private long lastActivity=InputTracker.Now;
+    internal double IdleSeconds {get{return InputTracker.Milliseconds(Interlocked.Read(ref lastActivity))/1000.0;}}
+    internal void TouchActivity(){Interlocked.Exchange(ref lastActivity,InputTracker.Now);}
     internal volatile string Mode="background";
     internal volatile string Message="已暂停，等待 Agent 按本次任务授权启用。";
     internal volatile string PauseShortcut="尚未注册";
@@ -164,13 +268,77 @@ internal sealed class Engine {
     private int cancelGeneration;
     internal IntPtr Owner;
     internal IntPtr FixtureWindow;
+    internal Engine(){guardReaper=new System.Threading.Timer(delegate{ReapGuards();},null,1000,1000);}
     internal void Enable(){
         if(Stopped||!InputMonitoringReady)throw new Fault("input_monitor_unavailable","输入监测尚未就绪，不能启用操作。");
         if(WindowCapture.HelperActive)throw new Fault("capture_busy","截图进程仍在运行，不能重新启用输入。");
+        TryClearHeld();
         if(Touch.Active||MessageButtonHeld)throw new Fault("contact_unreleased","仍有未确认释放的按键或触点，禁止重新启用。");
-        Armed=true;Message="操作已按本次明确授权启用；检测到新的用户输入时会等待。";
+        Armed=true;TouchActivity();Message="操作已按本次明确授权启用；检测到新的用户输入时会等待。";
     }
-    internal void Pause(string reason){Armed=false;Interlocked.Increment(ref cancelGeneration);Message=reason;if(windowCapture!=null)try{WindowCapture.Reset();}catch(Fault error){Message=reason+" "+error.Message;}}
+    internal void Pause(string reason){
+        Armed=false;Interlocked.Increment(ref cancelGeneration);Message=reason;guardsStale=true;
+        ReapGuards();
+        if(windowCapture!=null)try{WindowCapture.Reset();}catch(Fault error){Message=reason+" "+error.Message;}
+    }
+    internal void Shutdown(){
+        Stopped=true;Pause("程序正在退出。");
+        try{guardReaper.Dispose();}catch(Exception){}
+        lock(operation){ReleaseGuards();}
+        try{WindowCapture.Reset();}catch(Exception){}
+    }
+    private void ReapGuards(){
+        if(!Monitor.TryEnter(operation))return;
+        try{var g=guards;if(g!=null&&(guardsStale||InputTracker.Milliseconds(g.LastUsed)>GuardIdleMilliseconds)){guards=null;g.Dispose();}}
+        catch(Exception){}
+        finally{Monitor.Exit(operation);}
+    }
+    private void ReleaseGuards(){var g=guards;guards=null;if(g!=null)g.Dispose();}
+    /// <summary>Walks GW_OWNER on the same (PID, thread) to find the stable root window for ActivationGuard,
+    /// avoiding subclassing transient popups like Qt51514QWindowToolSaveBits.</summary>
+    private static IntPtr GuardAnchor(IntPtr target,uint pid,uint thread){
+        IntPtr cur=target;
+        for(int i=0;i<8;i++){
+            IntPtr owner=Native.GetWindow(cur,4);
+            if(owner==IntPtr.Zero||!Native.IsWindow(owner))break;
+            uint opid;uint othread=Native.GetWindowThreadProcessId(owner,out opid);
+            if(opid!=pid||othread!=thread)break;
+            cur=owner;
+        }
+        if(cur==target&&(Native.GetWindowLongPtr(target,-20).ToInt64()&0x80L)!=0){
+            IntPtr fallback=IntPtr.Zero;
+            Native.EnumWindows(delegate(IntPtr w,IntPtr unused){
+                if(w==target||!Native.IsWindowVisible(w)||Native.IsIconic(w))return true;
+                uint wpid;uint wthread=Native.GetWindowThreadProcessId(w,out wpid);
+                if(wpid==pid&&wthread==thread&&(Native.GetWindowLongPtr(w,-20).ToInt64()&0x80L)==0){fallback=w;return false;}
+                return true;
+            },IntPtr.Zero);
+            if(fallback!=IntPtr.Zero)cur=fallback;
+        }
+        return cur;
+    }
+    private GuardSession AcquireGuards(ObservedWindow target){
+        uint pid;uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
+        var g=guards;
+        // Reuse the active guard for any window on the same (PID, UI thread) — e.g. WeChat search dropdown Qt51514QWindowToolSaveBits
+        // shares the main window's thread and is already protected by processScope=true without tearing down or subclassing the popup!
+        if(g!=null&&(guardsStale||g.Pid!=target.Pid||g.Main.Thread!=thread||InputTracker.Milliseconds(g.LastUsed)>GuardIdleMilliseconds||!g.Main.Alive)){guards=null;g.Dispose();g=null;}
+        guardsStale=false;
+        if(g==null){
+            IntPtr anchor=GuardAnchor(target.Handle,target.Pid,thread);
+            var main=new ActivationGuard(anchor,true);
+            g=new GuardSession{Target=anchor,Pid=target.Pid,Main=main};
+            try{g.Companions=ActivationGuard.ProtectRelatedWindows(anchor);}catch(Fault){}
+            guards=g;
+        }
+        g.BeginAction();return g;
+    }
+    /// <summary>A release that timed out is still queued; once the receiver drains its sent queue it was processed.</summary>
+    private void TryClearHeld(){
+        if(!MessageButtonHeld)return;
+        IntPtr receiver=heldReceiver;if(receiver==IntPtr.Zero)return;
+        if(!Native.IsWindow(receiver)||Native.Flush(receiver,80)){MessageButtonHeld=false;heldReceiver=IntPtr.Zero;}
+    }
     internal static List<WindowItem> Windows(IntPtr exclude){
         var items=new List<WindowItem>();
         var parents=ActivationGuard.ReadProcessParents();
@@ -184,26 +352,42 @@ internal sealed class Engine {
             uint parent;items.Add(new WindowItem{Handle=w,Pid=pid,ParentPid=parents!=null&&parents.TryGetValue(pid,out parent)?(uint?)parent:null,Name=title,ProcessName=process,ZOrder=items.Count});return true;
         },IntPtr.Zero);return items;
     }
+    private static HashSet<uint> ProcessFamily(uint pid){
+        var family=new HashSet<uint>{pid};var parents=ActivationGuard.ReadProcessParents();if(parents==null)return family;
+        bool changed;do{changed=false;foreach(var entry in parents)if(entry.Key!=entry.Value&&family.Contains(entry.Value)&&family.Add(entry.Key))changed=true;}while(changed);
+        return family;
+    }
     internal object Status(){
         Native.Point real;bool available=Native.GetCursorPos(out real);
-        return new{controllerVersion="0.7.0-beta.19",activationGuard=ActivationGuard.Available,captureSettleMilliseconds=WindowCapture.SettleMilliseconds,backgroundWindowCapture=true,isolatedWindowCapture=true,windowIdentityGuard=true,targetQuarantine=true,postActionFrameGuard=true,windowMessageGestures=true,foregroundWindowId=Native.GetForegroundWindow().ToInt64().ToString(),windowZOrder=CaptureWindows().ConvertAll<string>(w=>w.Handle.ToInt64().ToString()),humanInputSequence=Human.Sequence,backgroundButtonHeld=MessageButtonHeld,armed=Armed,mode=Mode,scope="desktop",pointer=new{x=X,y=Y,visible=false},
+        IntPtr foreground=Native.GetForegroundWindow();uint foregroundPid;Native.GetWindowThreadProcessId(foreground,out foregroundPid);
+        string foregroundProcess=null;try{if(foregroundPid!=0)using(var p=Process.GetProcessById((int)foregroundPid))foregroundProcess=p.ProcessName;}catch(Exception){}
+        return new{controllerVersion=Version,activationGuard=ActivationGuard.Available,captureSettleMilliseconds=WindowCapture.SettleMilliseconds,backgroundWindowCapture=true,isolatedWindowCapture=true,windowIdentityGuard=true,targetQuarantine=true,postActionFrameGuard=true,windowMessageGestures=true,
+            backgroundKeyboard=true,nativeHover=true,buttons=Buttons,maxClickCount=3,humanizedGestures=true,horizontalWheel=true,modifierClicks=true,reusableObservations=true,localOcr=Ocr.Available,
+            foregroundWindowId=foreground.ToInt64().ToString(),foregroundProcessId=foregroundPid,foregroundProcess=foregroundProcess,windowZOrder=CaptureWindows().ConvertAll<string>(w=>w.Handle.ToInt64().ToString()),humanInputSequence=Human.Sequence,backgroundButtonHeld=MessageButtonHeld,armed=Armed,mode=Mode,scope="desktop",pointer=new{x=X,y=Y,visible=false},
         systemPointer=new{x=real.X,y=real.Y,available=available},overlayBounds=(object)null,message=Message,pauseShortcut=PauseShortcut,
-        limitations=new[]{"后台消息点击和拖动的兼容性取决于目标程序；触摸可能影响真实指针和焦点。","不支持独立键盘、跨窗口系统拖放和独立悬停；后台滚轮需改用滚动条点击。","当前同一时刻仅支持一个 Agent 控制会话。","没有 SendInput 或真实鼠标瞬移兜底。"}};}
+        limitations=new[]{"后台窗口消息的兼容性取决于目标程序；键盘以窗口消息投递，不经过系统输入法和真实键盘焦点。","跨窗口系统拖放未实现；Chromium 内嵌页面的键盘请改用浏览器通道。","当前同一时刻仅支持一个 Agent 控制会话。","没有 SendInput 或真实鼠标瞬移兜底。"}};}
     internal object Dispatch(Dictionary<string,object> request){
         string method=Json.Text(request,"method","");
         switch(method){
         case "status":return Status();
-        case "list_windows":var ws=Windows(Owner);return ws.ConvertAll<object>(w=>w.Export());
+        case "list_windows":TouchActivity();var ws=Windows(Owner);return ws.ConvertAll<object>(w=>w.Export());
         case "pause":Pause("Agent 已请求暂停。");return Status();
         case "enable":if(Mode!="background")throw new Fault("unsupported","MCP 启用仅支持后台消息模式，不会自动启用实验性触摸。");Enable();return Status();
-        case "release_capture":if(windowCapture!=null)WindowCapture.Reset();return Status();
-        case "observe":lock(operation){return Observe(Json.Flag(request,"screenshot",true),Json.Text(request,"windowId",""),Json.Text(request,"capture","desktop"));}
+        case "release_capture":if(windowCapture!=null)WindowCapture.Reset();guardsStale=true;ReapGuards();return Status();
+        case "observe":TouchActivity();lock(operation){Busy=true;try{return Observe(request);}finally{Busy=false;TouchActivity();}}
+        case "read_text":TouchActivity();lock(operation){Busy=true;try{return ReadText(request);}finally{Busy=false;TouchActivity();}}
+        case "scroll_find":TouchActivity();lock(operation){Busy=true;try{return ScrollFind(request);}finally{Busy=false;TouchActivity();}}
         case "move":{
-            var p=ReadPoint(request,"x","y");X=p.X;Y=p.Y;return new{x=X,y=Y,note="仅更新 Agent 坐标，未请求系统鼠标移动。"};
+            TouchActivity();
+            if(request.ContainsKey("observationId")){lock(operation){Busy=true;try{return Act(request,"hover");}finally{Busy=false;TouchActivity();}}}
+            var p=ReadPoint(request,"x","y");X=p.X;Y=p.Y;return new{x=X,y=Y,note="仅更新 Agent 坐标；带 observationId 与 windowId 时执行后台悬停。"};
         }
-        case "click":lock(operation){return Act(request,false);}
-        case "drag":lock(operation){return Act(request,true);}
-        case "scroll":lock(operation){return Act(request,false,true);}
+        case "hover":TouchActivity();lock(operation){Busy=true;try{return Act(request,"hover");}finally{Busy=false;TouchActivity();}}
+        case "click":TouchActivity();lock(operation){Busy=true;try{return Act(request,"click");}finally{Busy=false;TouchActivity();}}
+        case "drag":TouchActivity();lock(operation){Busy=true;try{return Act(request,"drag");}finally{Busy=false;TouchActivity();}}
+        case "scroll":TouchActivity();lock(operation){Busy=true;try{return Act(request,"scroll");}finally{Busy=false;TouchActivity();}}
+        case "type":TouchActivity();lock(operation){Busy=true;try{return Keyboard(request,true);}finally{Busy=false;TouchActivity();}}
+        case "key":TouchActivity();lock(operation){Busy=true;try{return Keyboard(request,false);}finally{Busy=false;TouchActivity();}}
         default:throw new Fault("unknown_method","未知操作："+method);
         }
     }
@@ -220,12 +404,22 @@ internal sealed class Engine {
             uint pid;Native.GetWindowThreadProcessId(w,out pid);list.Add(new ObservedWindow{Handle=w,Pid=pid,Bounds=bounds});return true;
         },IntPtr.Zero);return list;
     }
-    private object Observe(bool screenshot,string windowId,string capture="desktop"){
+    private static Native.Rect? ReadRegion(Dictionary<string,object> a){
+        object value;if(!a.TryGetValue("region",out value)||value==null)return null;
+        var map=value as Dictionary<string,object>;
+        if(map==null)throw new Fault("invalid_argument","region 必须是 {x, y, width, height} 对象。");
+        int x=Json.Number(map,"x",0,50000),y=Json.Number(map,"y",0,50000),w=Json.Number(map,"width",16,50000),h=Json.Number(map,"height",16,50000);
+        return new Native.Rect{Left=x,Top=y,Right=x+w,Bottom=y+h};
+    }
+    private object Observe(Dictionary<string,object> a){
+        return Observe(Json.Flag(a,"screenshot",true),Json.Text(a,"windowId",""),Json.Text(a,"capture","desktop"),Json.Number(a,"maxDimension",200,4096,1280),Json.Text(a,"format","png"),ReadRegion(a),Json.Flag(a,"ocr",false),Json.Text(a,"query",""));
+    }
+    private object Observe(bool screenshot,string windowId,string capture="desktop",int maxDimension=1280,string format="png",Native.Rect? regionCrop=null,bool runOcr=false,string ocrQuery=""){
         lock(sync){observation=null;}
         if(capture!="desktop"&&capture!="window")throw new Fault("invalid_argument","capture 必须为 desktop 或 window。");
         if(windowId!=""&&capture=="desktop")throw new Fault("invalid_argument","提供 windowId 时必须使用 capture=window，不能把前台屏幕裁剪误认为后台画面。");
         if(capture=="window"&&windowId=="")throw new Fault("invalid_argument","后台窗口采集需要 windowId；这只是本次观察的地址，不是长期绑定。");
-        if(capture=="window"&&!screenshot)throw new Fault("invalid_argument","后台窗口操作必须先取得真实后台截图，不能跳过画面采集。");
+        if(capture=="window"&&!screenshot&&!runOcr)throw new Fault("invalid_argument","后台窗口操作必须先取得真实后台截图或本地 OCR 识别结果，不能跳过画面采集。");
         var desktop=DesktopBounds();Rectangle region=new Rectangle(desktop.Left,desktop.Top,desktop.Width,desktop.Height);object window=null;
         ObservedWindow target=null;
         if(windowId!=""){
@@ -242,25 +436,29 @@ internal sealed class Engine {
         }
         if(region.Width<=0||region.Height<=0)throw new Fault("offscreen","截图区域不在显示器内。");
         if(target!=null)ValidateTarget(target);
+        // Keep the cached session alive (unprotected) so consecutive actions/hovers/popups on the same process don't pay hook attach latency.
+        var g=guards;if(target!=null&&g!=null&&g.Pid==target.Pid&&!guardsStale)g.Renew();
         IntPtr captureForeground=Native.GetForegroundWindow();bool coveredBefore=target!=null&&Above(captureForeground,target.Handle);
         int captureInputSequence=Human.Sequence;
         object picture=null;
-        if(screenshot&&target!=null){
+        if((screenshot||runOcr)&&target!=null){
             if(windowCapture!=null&&!windowCapture.IsCompleted)throw new Fault("capture_busy","上次后台画面采集尚未结束，请稍后再观察。");
-            windowCapture=Task.Run(()=>WindowCapture.Capture(target.Handle,target.Bounds));
+            windowCapture=Task.Run(()=>WindowCapture.Capture(target.Handle,target.Bounds,screenshot,runOcr,ocrQuery,maxDimension,format,regionCrop));
             try{if(!windowCapture.Wait(6000)){WindowCapture.Reset();throw new Fault("capture_timeout","后台画面采集超时，已停止截图进程；没有激活目标窗口。");}picture=windowCapture.Result;}
             catch(AggregateException error){throw error.GetBaseException();}
         }else if(screenshot){
-            double scale=Math.Min(1,Math.Sqrt(4000000.0/((long)region.Width*region.Height)));
-            int width=Math.Max(1,(int)(region.Width*scale)),height=Math.Max(1,(int)(region.Height*scale));
+            double areaScale=Math.Min(1,Math.Sqrt(4000000.0/((long)region.Width*region.Height)));
+            double dimScale=Math.Min(1,(double)maxDimension/Math.Max(region.Width,region.Height));
+            double scale=Math.Min(areaScale,dimScale);
+            int width=Math.Max(1,(int)Math.Round(region.Width*scale)),height=Math.Max(1,(int)Math.Round(region.Height*scale));
             double scaleX=(double)region.Width/width,scaleY=(double)region.Height/height;
-            using(var image=new Bitmap(width,height))using(var g=Graphics.FromImage(image))using(var stream=new MemoryStream()){
-                g.Clear(Color.Black);
+            using(var image=new Bitmap(width,height))using(var gr=Graphics.FromImage(image))using(var stream=new MemoryStream()){
+                gr.Clear(Color.Black);
                 foreach(Screen monitor in Screen.AllScreens){
                     var piece=Rectangle.Intersect(region,monitor.Bounds);if(piece.Width<=0||piece.Height<=0)continue;
                     using(var tile=new Bitmap(piece.Width,piece.Height))using(var tg=Graphics.FromImage(tile)){
                         tg.CopyFromScreen(piece.Left,piece.Top,0,0,piece.Size);
-                        g.DrawImage(tile,new RectangleF((float)((piece.Left-region.Left)/scaleX),(float)((piece.Top-region.Top)/scaleY),(float)(piece.Width/scaleX),(float)(piece.Height/scaleY)));
+                        gr.DrawImage(tile,new RectangleF((float)((piece.Left-region.Left)/scaleX),(float)((piece.Top-region.Top)/scaleY),(float)(piece.Width/scaleX),(float)(piece.Height/scaleY)));
                     }
                 }
                 image.Save(stream,ImageFormat.Png);
@@ -276,17 +474,67 @@ internal sealed class Engine {
         var o=new Observation{Token=Guid.NewGuid().ToString("N"),Bounds=desktop,At=InputTracker.Now,Windows=CaptureWindows(),Target=target,FrameTimestamp=captured==null?0:captured.frameTimestamp100ns,ImageHash=captured==null?null:captured.contentHash};
         if(target!=null)o.RelatedWindows=RelatedWindowState(o.Windows,target);
         bool userInputDuringCapture=Human.Sequence!=captureInputSequence;
-        if(target!=null&&!userInputDuringCapture&&(Native.GetForegroundWindow()!=captureForeground||(coveredBefore&&Above(target.Handle,captureForeground)))){
-            Pause("后台画面采集期间前台窗口或层级发生变化，已暂停。");throw new Fault("capture_interference","采集期间焦点或层级发生变化，没有把本次画面当成无干扰操作。");
+        if(target!=null&&!userInputDuringCapture){
+            IntPtr now=Native.GetForegroundWindow();bool tookForeground=false;
+            if(now!=captureForeground){uint pid;Native.GetWindowThreadProcessId(now,out pid);tookForeground=ProcessFamily(target.Pid).Contains(pid);}
+            if(tookForeground||(coveredBefore&&now==captureForeground&&Above(target.Handle,captureForeground))){
+                Pause("后台画面采集期间目标程序抢占了前台或层级，已暂停。");throw new Fault("capture_interference","采集期间目标程序改变了焦点或层级，没有把本次画面当成无干扰操作。");
+            }
         }
+        bool fresh=FreshAfterAction(o);
         lock(sync){observation=o;}
-        return new{scope=target==null?"desktop":"window",capture=capture,observationId=o.Token,validForMs=15000,window=window,inputAllowed=FreshAfterAction(o),userInputDuringCapture=userInputDuringCapture,foregroundWindowId=Native.GetForegroundWindow().ToInt64().ToString(),bounds=new{x=desktop.Left,y=desktop.Top,width=desktop.Width,height=desktop.Height},screenshot=picture,
-            note=target==null?"桌面落点路由。windowId 仅裁剪屏幕截图。":"本次观察按窗口句柄采集和操作，允许被遮挡；不切到前台。x/y 仍为屏幕物理像素，请按截图原点和 scaleX/scaleY 换算。"};
+        return new{scope=target==null?"desktop":"window",capture=capture,observationId=o.Token,validForMs=ObservationValidMs,maxUses=20,window=window,inputAllowed=true,frameChangedSinceLastAction=fresh,userInputDuringCapture=userInputDuringCapture,foregroundWindowId=Native.GetForegroundWindow().ToInt64().ToString(),bounds=new{x=desktop.Left,y=desktop.Top,width=desktop.Width,height=desktop.Height},screenshot=screenshot?picture:null,ocr=captured!=null?captured.ocr:null,
+            note=target==null?"桌面落点路由。windowId 仅裁剪屏幕截图。":"后台句柄观察，不切前台。x/y 为屏幕物理像素，可传 keepObservation=true 连续复用。"};
+    }
+    /// <summary>Local Windows OCR on a background window without returning a base64 image (saves ~95% vision tokens).</summary>
+    private object ReadText(Dictionary<string,object> a){
+        string windowId=Json.Text(a,"windowId","");
+        if(string.IsNullOrEmpty(windowId))throw new Fault("invalid_argument","read_text 需要 windowId。");
+        string query=Json.Text(a,"query","");
+        var crop=ReadRegion(a);
+        var raw=Observe(false,windowId,"window",1280,"png",crop,true,query);
+        var map=Json.Read(Json.Write(raw),32*1024*1024);
+        var ocr=map["ocr"] as Dictionary<string,object>;
+        return new{windowId=windowId,observationId=map["observationId"],validForMs=ObservationValidMs,maxUses=20,inputAllowed=true,coordinateSpace="physical-screen-pixels",
+            query=query,language=ocr!=null?ocr["language"]:"",
+            matches=ocr!=null?ocr["matches"]:new object[0],
+            lines=string.IsNullOrEmpty(query)&&ocr!=null?ocr["lines"]:new object[0]};
+    }
+    /// <summary>Scrolls a background list and runs local OCR after each step until query appears or the list reaches the end.</summary>
+    private object ScrollFind(Dictionary<string,object> a){
+        string windowId=Json.Text(a,"windowId","");
+        string query=Json.Text(a,"query","");
+        if(string.IsNullOrEmpty(windowId)||string.IsNullOrEmpty(query))throw new Fault("invalid_argument","scroll_find 需要 windowId 与 query。");
+        var at=ReadPoint(a,"x","y");
+        int delta=Json.Number(a,"delta",-2400,2400,-360);
+        if(delta==0)throw new Fault("invalid_argument","delta 不能为零。");
+        int maxScrolls=Json.Number(a,"maxScrolls",1,30,12);
+        int delayMs=Json.Number(a,"delayMs",80,1500,220);
+        var crop=ReadRegion(a);
+        int scrolls=0;string lastHash=null;int unchanged=0;
+        while(true){
+            var raw=Observe(false,windowId,"window",1280,"png",crop,true,query);
+            var obs=observation;
+            var map=Json.Read(Json.Write(raw),32*1024*1024);
+            var ocr=map["ocr"] as Dictionary<string,object>;
+            var matches=ocr!=null?ocr["matches"] as System.Collections.IList:null;
+            if(matches!=null&&matches.Count>0){
+                return new{found=true,scrolls=scrolls,windowId=windowId,observationId=map["observationId"],validForMs=ObservationValidMs,maxUses=20,coordinateSpace="physical-screen-pixels",matches=matches};
+            }
+            string hash=obs!=null?obs.ImageHash:null;
+            if(scrolls>0&&hash!=null&&hash==lastHash){if(++unchanged>=2)break;} else unchanged=0;
+            lastHash=hash;
+            if(scrolls>=maxScrolls)break;
+            Act(new Dictionary<string,object>{{"windowId",windowId},{"observationId",map["observationId"]},{"x",at.X},{"y",at.Y},{"delta",delta}}, "scroll");
+            scrolls++;
+            Thread.Sleep(delayMs);
+        }
+        return new{found=false,scrolls=scrolls,reachedEnd=unchanged>=2,windowId=windowId,observationId=observation!=null?observation.Token:null,matches=new object[0]};
     }
     private Observation Validate(Dictionary<string,object> a){
         Observation o;lock(sync){o=observation;}
         if(o==null||o.Token!=Json.Text(a,"observationId",""))throw new Fault("stale_observation","请先 observe，再使用返回的 observationId。");
-        if(InputTracker.Milliseconds(o.At)>15000)throw new Fault("stale_observation","观察已过期，请重新观察。");
+        if(InputTracker.Milliseconds(o.At)>ObservationValidMs)throw new Fault("stale_observation","观察已过期，请重新观察。");
         if(!SameBounds(DesktopBounds(),o.Bounds))throw new Fault("window_changed","显示器布局已改变，请重新观察。");
         return o;
     }
@@ -294,6 +542,12 @@ internal sealed class Engine {
         Tuple<uint,long,string> previous;
         if(o.Target==null||!actionFrames.TryGetValue(o.Target.Handle,out previous)||FrameAdvanced(o.Target.Pid,o.FrameTimestamp,o.ImageHash,previous))return true;
         string windows;return actionWindows.TryGetValue(o.Target.Handle,out windows)&&windows!=o.RelatedWindows;
+    }
+    /// <summary>An unchanged frame only blocks repeating the same gesture at the same spot, not the whole window.</summary>
+    private bool RepeatsLastAction(Observation o,string kind,Native.Point at){
+        Tuple<string,Native.Point> last;
+        if(o.Target==null||!actionPoints.TryGetValue(o.Target.Handle,out last))return false;
+        return last.Item1==kind&&Math.Abs(last.Item2.X-at.X)<=8&&Math.Abs(last.Item2.Y-at.Y)<=8;
     }
     private static string RelatedWindowState(List<ObservedWindow> windows,ObservedWindow target){
         var handles=new List<long>();foreach(var window in windows)if(window.Pid==target.Pid&&window.Handle!=target.Handle)handles.Add(window.Handle.ToInt64());
@@ -313,7 +567,6 @@ internal sealed class Engine {
         uint pid;Native.GetWindowThreadProcessId(root,out pid);
         if(saved==null||saved.Pid!=pid||!SameBounds(Bounds(root),saved.Bounds))
             throw new Fault("window_changed","落点处的窗口或遮挡关系已变化，请重新观察。");
-        // Compare the covering stack, so rounded/transparent corners can still hit the window underneath.
         var previous=o.Windows.FindAll(w=>w.Bounds.Contains(p.X,p.Y));
         var current=CaptureWindows().FindAll(w=>w.Bounds.Contains(p.X,p.Y));
         if(previous.Count!=current.Count)throw new Fault("window_changed","落点处的窗口或遮挡关系已变化，请重新观察。");
@@ -336,7 +589,14 @@ internal sealed class Engine {
         if(!target.Explicit)return Human.Busy();
         uint foregroundPid;Native.GetWindowThreadProcessId(Native.GetForegroundWindow(),out foregroundPid);
         if(foregroundPid==target.Pid)return Human.Busy();
-        foreach(int button in new[]{1,2,4,5,6})if((Native.GetAsyncKeyState(button)&0x8000)!=0)return true;
+        if(InputTracker.AnyMouseButtonDown()){
+            Native.Point real;
+            if(Native.GetCursorPos(out real)){
+                IntPtr over=Native.WindowFromPoint(real);
+                uint overPid;Native.GetWindowThreadProcessId(over,out overPid);
+                if(overPid==target.Pid)return true;
+            }
+        }
         return false;
     }
     private void WaitForIdle(int generation,ObservedWindow target){
@@ -352,7 +612,6 @@ internal sealed class Engine {
         IntPtr current=root;
         for(int i=0;i<16;i++){
             var local=p;Native.ScreenToClient(current,ref local);
-            // Transparent render layers are not input surfaces, including in covered windows.
             IntPtr child=Native.ChildWindowFromPointEx(current,local,7u);
             if(child==IntPtr.Zero||child==current)break;current=child;
         }return current;
@@ -363,7 +622,7 @@ internal sealed class Engine {
     private static List<Native.Point> GesturePath(Dictionary<string,object> request,Native.Point from,Native.Point to){
         var result=new List<Native.Point>{from};object value;
         if(request.TryGetValue("path",out value)){
-            var points=value as System.Collections.IList;if(points==null||points.Count>128)throw new Fault("invalid_argument","path 必须是最多 128 个中间坐标的数组。");
+            var points=value as System.Collections.IList;if(points==null||points.Count>256)throw new Fault("invalid_argument","path 必须是最多 256 个中间坐标的数组。");
             foreach(object item in points){var row=item as Dictionary<string,object>;if(row==null||row.Count!=2||!row.ContainsKey("x")||!row.ContainsKey("y"))throw new Fault("invalid_argument","path 每个坐标只能包含整数 x、y。");result.Add(ReadPoint(row,"x","y"));}
         }
         result.Add(to);return result;
@@ -371,77 +630,202 @@ internal sealed class Engine {
     private static Native.Point ClientPoint(IntPtr receiver,Native.Point screen){
         if(!Native.ScreenToClient(receiver,ref screen)||screen.X<short.MinValue||screen.X>short.MaxValue||screen.Y<short.MinValue||screen.Y>short.MaxValue)throw new Fault("unsupported","控件坐标超出窗口消息范围。");return screen;
     }
-    private void MessageGesture(IntPtr receiver,ObservedWindow target,List<Native.Point> path,bool drag,int duration,int count,int hold,string button,int generation,int humanSequence,IntPtr foreground,ActivationGuard guard){
-        uint receiverPid;Native.GetWindowThreadProcessId(receiver,out receiverPid);
-        bool wasBehind=Above(foreground,target.Handle);
-        foreach(var point in path)ClientPoint(receiver,point);
-        var cumulative=new double[path.Count];for(int i=1;i<path.Count;i++){double dx=path[i].X-path[i-1].X,dy=path[i].Y-path[i-1].Y;cumulative[i]=cumulative[i-1]+Math.Sqrt(dx*dx+dy*dy);}
-        uint down=button=="left"?Native.LEFTDOWN:Native.RIGHTDOWN,up=button=="left"?Native.LEFTUP:Native.RIGHTUP,twice=button=="left"?Native.LEFTDOUBLE:Native.RIGHTDOUBLE;
-        uint pressed=button=="left"?1u:2u;var last=ClientPoint(receiver,path[0]);var lastScreen=path[0];
-        if(guard!=null)guard.UpdatePointer(lastScreen,0);
-        Native.Send(receiver,Native.MOVE,UIntPtr.Zero,Native.Pack(last.X,last.Y));
+    private static int ModifierBit(string name){
+        switch(name.Trim().ToLowerInvariant()){
+        case "shift":return 1;
+        case "ctrl":case "control":return 2;
+        case "alt":case "menu":case "option":return 4;
+        case "win":case "meta":case "cmd":case "super":case "windows":return 8;
+        default:return 0;
+        }
+    }
+    private static int ModifierMask(Dictionary<string,object> a){
+        object value;if(!a.TryGetValue("modifiers",out value))return 0;
+        var list=value as System.Collections.IList;if(list==null||list.Count>4)throw new Fault("invalid_argument","modifiers 必须是 ctrl/shift/alt/win 组成的数组。");
+        int mask=0;foreach(object item in list){var name=item as string;int bit=name==null?0:ModifierBit(name);if(bit==0)throw new Fault("invalid_argument","未知修饰键："+item);mask|=bit;}
+        return mask;
+    }
+    private static uint ModifierMk(int mask){uint mk=0;if((mask&1)!=0)mk|=4;if((mask&2)!=0)mk|=8;return mk;}
+    private static uint ButtonMk(string button){switch(button){case "left":return 1;case "right":return 2;case "middle":return 0x10;case "x1":return 0x20;default:return 0x40;}}
+    private static uint ButtonBit(string button){switch(button){case "left":return 1;case "right":return 2;case "middle":return 4;case "x1":return 8;default:return 16;}}
+    private static void ButtonMessages(string button,out uint down,out uint up,out uint twice,out uint high){
+        high=0;
+        switch(button){
+        case "left":down=Native.LEFTDOWN;up=Native.LEFTUP;twice=Native.LEFTDOUBLE;break;
+        case "right":down=Native.RIGHTDOWN;up=Native.RIGHTUP;twice=Native.RIGHTDOUBLE;break;
+        case "middle":down=Native.MIDDLEDOWN;up=Native.MIDDLEUP;twice=Native.MIDDLEDOUBLE;break;
+        default:down=Native.XDOWN;up=Native.XUP;twice=Native.XDOUBLE;high=(button=="x1"?1u:2u)<<16;break;
+        }
+    }
+    private sealed class GestureState {
+        internal IntPtr Receiver;internal uint ReceiverPid;internal ObservedWindow Target;
+        internal int Generation,HumanSequence;internal IntPtr Foreground;internal bool WasBehind;
+        internal HashSet<uint> Family;internal GuardSession Session;internal long LastFull;internal bool Pending;
+    }
+    /// <summary>Only the target application taking the foreground or rising above it is interference;
+    /// the user switching among unrelated windows is not.</summary>
+    private bool Interfered(GestureState st){
+        IntPtr now=Native.GetForegroundWindow();
+        if(now!=st.Foreground){
+            if(st.Family==null)return Human.Sequence==st.HumanSequence;
+            uint pid;Native.GetWindowThreadProcessId(now,out pid);return st.Family.Contains(pid);
+        }
+        return st.WasBehind&&Above(st.Target.Handle,st.Foreground);
+    }
+    private void CheckGesture(GestureState st,bool forceFull){
+        Gate(st.Generation);
+        if(Human.Sequence!=st.HumanSequence&&InputConflicts(st.Target))throw new Fault("interrupted","检测到目标窗口中的用户输入，后台操作已取消并释放按键。");
+        bool full=forceFull||InputTracker.Milliseconds(st.LastFull)>=100;
+        if((full||Native.GetForegroundWindow()!=st.Foreground)&&Interfered(st))throw new Fault("foreground_interference","目标程序抢占了前台或层级，已取消并释放。");
+        if(!full)return;
+        st.LastFull=InputTracker.Now;
+        ValidateTarget(st.Target);
+        uint pid;Native.GetWindowThreadProcessId(st.Receiver,out pid);
+        if(!Native.IsWindow(st.Receiver)||pid!=st.ReceiverPid)throw new Fault("window_changed","手势接收控件已经变化。");
+        if(st.Session!=null)st.Session.Renew();
+    }
+    private void WaitMs(GestureState st,int ms){
+        if(ms<=0)return;long start=InputTracker.Now;
+        while(true){double left=ms-InputTracker.Milliseconds(start);if(left<=0)break;CheckGesture(st,false);Thread.Sleep((int)Math.Max(1,Math.Min(10,left)));}
+    }
+    private Action Renewal(GestureState st){return delegate{if(st.Session!=null)st.Session.Renew();};}
+    private void Drain(GestureState st,int maxMilliseconds){
+        if(!st.Pending)return;
+        if(!Native.Flush(st.Receiver,maxMilliseconds,Renewal(st)))throw new Fault("delivery_failed","目标窗口长时间未处理上一条输入。请重新观察后判断结果，不要直接重试。");
+        st.Pending=false;
+    }
+    private void EmitMouse(GestureState st,uint msg,uint wparam,Native.Point screen,uint buttons){
+        Drain(st,FlushTimeoutMs);
+        var client=ClientPoint(st.Receiver,screen);
+        if(st.Session!=null)st.Session.Main.UpdatePointer(screen,buttons);
+        if(Native.Deliver(st.Receiver,msg,new UIntPtr(wparam),Native.Pack(client.X,client.Y))==Native.Delivery.Pending)st.Pending=true;
+    }
+    private void EmitRaw(GestureState st,uint msg,uint wparam,IntPtr lparam){
+        Drain(st,FlushTimeoutMs);
+        if(Native.Deliver(st.Receiver,msg,new UIntPtr(wparam),lparam)==Native.Delivery.Pending)st.Pending=true;
+    }
+    private static Native.Rect ReceiverBounds(IntPtr receiver,Native.Rect fallback){Native.Rect r;return Native.GetWindowRect(receiver,out r)&&r.Width>0&&r.Height>0?r:fallback;}
+    private void MessageGesture(GestureState st,List<Native.Point> path,bool drag,int duration,int count,int hold,string button,int modifiers,bool humanize){
+        foreach(var point in path)ClientPoint(st.Receiver,point);
+        uint down,up,twice,high;ButtonMessages(button,out down,out up,out twice,out high);
+        uint pressed=ButtonMk(button)|ModifierMk(modifiers)|high,released=ModifierMk(modifiers)|high,bit=ButtonBit(button),idle=ModifierMk(modifiers);
+        if(st.Session!=null)st.Session.SetModifiers(modifiers);
+        var start=path[0];var last=start;
+        if(humanize)foreach(var point in Motion.Approach(start,ReceiverBounds(st.Receiver,st.Target.Bounds),random)){EmitMouse(st,Native.MOVE,idle,point,0);WaitMs(st,10+random.Next(12));}
+        EmitMouse(st,Native.MOVE,idle,start,0);
+        if(humanize)WaitMs(st,30+random.Next(50));
         for(int click=0;click<count;click++){
-            Gate(generation);if(Human.Sequence!=humanSequence&&InputConflicts(target))throw new Fault("human_busy","检测到目标窗口中的用户输入，本次手势已取消。");
-            ValidateTarget(target);if(Native.GetForegroundWindow()!=foreground||(wasBehind&&Above(target.Handle,foreground)))throw new Fault("foreground_interference","前台或窗口层级变化，已取消后续手势。");
-            bool started=false,deliveryUncertain=false;
+            CheckGesture(st,true);
+            bool started=false,uncertain=false;
             try{
-                started=true;MessageButtonHeld=true;if(guard!=null)guard.UpdatePointer(lastScreen,pressed);Native.Send(receiver,click==0?down:twice,new UIntPtr(pressed),Native.Pack(last.X,last.Y));
-                long start=InputTracker.Now;int span=drag?duration:hold;
-                while(span>0){
-                    Gate(generation);if(Human.Sequence!=humanSequence&&InputConflicts(target))throw new Fault("interrupted","检测到目标窗口中的用户输入，后台手势已取消并释放按键。");
-                    ValidateTarget(target);uint pid;Native.GetWindowThreadProcessId(receiver,out pid);
-                    if(!Native.IsWindow(receiver)||pid!=receiverPid)throw new Fault("window_changed","手势接收控件已经变化。");
-                    if(Native.GetForegroundWindow()!=foreground||(wasBehind&&Above(target.Handle,foreground)))throw new Fault("foreground_interference","手势期间前台或层级变化，已取消并释放。");
-                    double fraction=Math.Min(1,InputTracker.Milliseconds(start)/span);
-                    if(drag){
-                        double distance=fraction*cumulative[cumulative.Length-1];int segment=1;while(segment<cumulative.Length-1&&cumulative[segment]<distance)segment++;
-                        double length=cumulative[segment]-cumulative[segment-1],t=length<=0?1:(distance-cumulative[segment-1])/length;
-                        var point=new Native.Point((int)Math.Round(path[segment-1].X+(path[segment].X-path[segment-1].X)*t),(int)Math.Round(path[segment-1].Y+(path[segment].Y-path[segment-1].Y)*t));
-                        last=ClientPoint(receiver,point);lastScreen=point;if(guard!=null)guard.UpdatePointer(point,pressed);Native.Send(receiver,Native.MOVE,new UIntPtr(pressed),Native.Pack(last.X,last.Y));X=point.X;Y=point.Y;
+                started=true;MessageButtonHeld=true;heldReceiver=st.Receiver;
+                EmitMouse(st,click==1?twice:down,pressed,last,bit);
+                if(drag){
+                    WaitMs(st,humanize?40+random.Next(60):0);
+                    var samples=Motion.Trajectory(path,duration,humanize,random);var clock=Stopwatch.StartNew();
+                    for(int i=1;i<samples.Count;i++){
+                        while(clock.Elapsed.TotalMilliseconds<samples[i].T){CheckGesture(st,false);double left=samples[i].T-clock.Elapsed.TotalMilliseconds;if(left>1)Thread.Sleep((int)Math.Min(10,left));}
+                        CheckGesture(st,false);
+                        EmitMouse(st,Native.MOVE,pressed,samples[i].P,bit);last=samples[i].P;X=last.X;Y=last.Y;
                     }
-                    if(fraction>=1)break;Thread.Sleep(12);
-                }
-            }catch(Fault error){deliveryUncertain=error.Code=="delivery_failed";throw;}
+                    WaitMs(st,humanize?50+random.Next(90):0);
+                }else WaitMs(st,hold>0?hold:humanize?45+random.Next(65):0);
+            }catch(Fault error){uncertain=error.Code=="delivery_failed";throw;}
             finally{
                 if(started){
-                    if(guard!=null)guard.UpdatePointer(lastScreen,0);
-                    uint pid;Native.GetWindowThreadProcessId(receiver,out pid);
-                    if(!Native.IsWindow(receiver)||pid!=receiverPid)MessageButtonHeld=false;
+                    if(st.Session!=null)st.Session.Main.UpdatePointer(last,0);
+                    uint pid;Native.GetWindowThreadProcessId(st.Receiver,out pid);
+                    if(!Native.IsWindow(st.Receiver)||pid!=st.ReceiverPid){MessageButtonHeld=false;heldReceiver=IntPtr.Zero;}
                     else{
-                        if(!deliveryUncertain)try{Native.Send(receiver,up,UIntPtr.Zero,Native.Pack(last.X,last.Y));MessageButtonHeld=false;}catch{deliveryUncertain=true;}
-                        if(deliveryUncertain){
-                            bool queued=Native.QueueMouseCancel(receiver,up,last);
+                        bool released2=false;
+                        if(!uncertain){
+                            try{EmitMouse(st,up,released,last,0);released2=!st.Pending||Native.Flush(st.Receiver,FlushTimeoutMs,Renewal(st));if(released2)st.Pending=false;}
+                            catch(Fault){}
+                        }
+                        if(released2){MessageButtonHeld=false;heldReceiver=IntPtr.Zero;}
+                        else{
+                            var client=last;Native.ScreenToClient(st.Receiver,ref client);
+                            bool queued=Native.QueueMouseCancel(st.Receiver,up,client);
                             Pause("后台按键释放未确认；禁止继续输入。");
-                            throw new Fault("button_release_unconfirmed","目标消息处理超时；"+(queued?"已排队取消和释放，但无法确认目标完成":"取消或释放未能完整排队")+"。禁止重试点击或切换物理输入兜底。");
+                            throw new Fault("button_release_unconfirmed","目标消息处理超时；"+(queued?"已排队取消和释放，目标恢复响应后会自动解除锁定":"取消或释放未能完整排队")+"。禁止重试点击或切换物理输入兜底。");
                         }
                     }
                 }
             }
-            if(click+1<count)Thread.Sleep(40);
+            if(click+1<count)WaitMs(st,humanize?70+random.Next(60):40);
         }
     }
-    private object Act(Dictionary<string,object> a,bool drag,bool scroll=false){
+    private void Hover(GestureState st,List<Native.Point> path,int duration,bool humanize,int modifiers){
+        if(st.Session!=null)st.Session.SetModifiers(modifiers);
+        uint idle=ModifierMk(modifiers);var end=path[path.Count-1];
+        bool sameEndpoints=path.Count==2&&path[0].X==path[1].X&&path[0].Y==path[1].Y;
+        if(sameEndpoints&&humanize&&duration>0){
+            var approach=Motion.Approach(end,ReceiverBounds(st.Receiver,st.Target.Bounds),random);
+            if(approach.Count>0){path=new List<Native.Point>(approach);path.Add(end);sameEndpoints=false;}
+        }
+        if(duration<=0||sameEndpoints){
+            var bounds=ReceiverBounds(st.Receiver,st.Target.Bounds);
+            var near=new Native.Point(end.X>bounds.Left?end.X-1:end.X+1,end.Y);
+            EmitMouse(st,Native.MOVE,idle,near,0);EmitMouse(st,Native.MOVE,idle,end,0);
+        }else{
+            var samples=Motion.Trajectory(path,duration,humanize,random);var clock=Stopwatch.StartNew();
+            foreach(var sample in samples){
+                while(clock.Elapsed.TotalMilliseconds<sample.T){CheckGesture(st,false);double left=sample.T-clock.Elapsed.TotalMilliseconds;if(left>1)Thread.Sleep((int)Math.Min(10,left));}
+                EmitMouse(st,Native.MOVE,idle,sample.P,0);X=sample.P.X;Y=sample.P.Y;
+            }
+        }
+        X=end.X;Y=end.Y;Drain(st,FlushTimeoutMs);
+    }
+    private void Wheel(GestureState st,Native.Point at,int delta,int deltaX,int modifiers,bool humanize){
+        if(st.Session!=null)st.Session.SetModifiers(modifiers);
+        uint mk=ModifierMk(modifiers);
+        EmitMouse(st,Native.MOVE,mk,at,0);
+        foreach(var axis in new[]{new{msg=Native.WHEEL,value=delta},new{msg=Native.HWHEEL,value=deltaX}}){
+            int left=axis.value;
+            while(left!=0){
+                CheckGesture(st,false);
+                int chunk=humanize?Math.Sign(left)*Math.Min(120,Math.Abs(left)):left;left-=chunk;
+                EmitRaw(st,axis.msg,((uint)(ushort)(short)chunk<<16)|mk,Native.Pack(at.X,at.Y));
+                if(left!=0)WaitMs(st,25+random.Next(40));
+            }
+        }
+        Drain(st,FlushTimeoutMs);
+    }
+    private static bool ShouldPause(Exception error,string mode){
+        if(mode=="touch")return true;
+        var fault=error as Fault;if(fault==null)return true;
+        switch(fault.Code){case "human_busy":case "interrupted":case "paused":case "window_changed":case "offscreen":case "invalid_argument":case "guard_timeout":case "guard_unavailable":case "wrong_target":case "stale_observation":case "unverified_frame":case "unsupported":return false;default:return true;}
+    }
+    private object Act(Dictionary<string,object> a,string kind){
+        bool drag=kind=="drag",scroll=kind=="scroll",hover=kind=="hover",click=kind=="click";
         int generation=Interlocked.CompareExchange(ref cancelGeneration,0,0);Gate(generation);
+        TryClearHeld();
         if(Touch.Active||MessageButtonHeld){Pause("仍有未确认释放的按键或触点，请手动取消目标操作。");throw new Fault("contact_unreleased","仍有未确认释放的按键或触点，请手动取消目标操作后重开控制器。");}
         string mode=Mode;
-        int count=!drag&&!scroll?Json.Number(a,"clickCount",1,2,1):1,hold=!drag&&!scroll?Json.Number(a,"holdMs",0,2000,0):0;
-        if(count>1&&hold>0)throw new Fault("invalid_argument","双击不能同时设置长按。");
-        if(mode=="touch"&&(count>1||hold>0||a.ContainsKey("path")))throw new Fault("unsupported","双击、长按和路径拖动仅支持后台消息模式。");
-        int delta=scroll?Json.Number(a,"delta",-1200,1200):0;
-        if(scroll&&delta==0)throw new Fault("invalid_argument","delta 不能为零；负数向下滚动，正数向上。");
+        int count=click?Json.Number(a,"clickCount",1,3,1):1,hold=click?Json.Number(a,"holdMs",0,5000,0):0;
+        if(count>1&&hold>0)throw new Fault("invalid_argument","多击不能同时设置长按。");
+        bool humanize=Json.Flag(a,"humanize",false),keep=Json.Flag(a,"keepObservation",false);
+        int modifiers=ModifierMask(a);
+        if(mode=="touch"&&(count>1||hold>0||a.ContainsKey("path")||humanize||modifiers!=0||hover))throw new Fault("unsupported","多击、长按、路径、拟人轨迹、修饰键和悬停仅支持后台消息模式。");
+        int delta=scroll?Json.Number(a,"delta",-12000,12000,0):0,deltaX=scroll?Json.Number(a,"deltaX",-12000,12000,0):0;
+        if(scroll&&delta==0&&deltaX==0)throw new Fault("invalid_argument","delta 与 deltaX 不能同时为零；delta 负数向下、正数向上，deltaX 正数向右。");
         string button=Json.Text(a,"button","left");
-        if(button!="left"&&button!="right")throw new Fault("invalid_argument","button 只能为 left 或 right。");
-        if(mode=="touch"&&button!="left")throw new Fault("unsupported","触摸通道尚不提供右键。");
+        if(Array.IndexOf(Buttons,button)<0)throw new Fault("invalid_argument","button 只能为 left、right、middle、x1 或 x2。");
+        if(mode=="touch"&&button!="left")throw new Fault("unsupported","触摸通道只提供左键。");
         var from=ReadPoint(a,"x","y");var to=drag?ReadPoint(a,"toX","toY"):from;
         if(scroll&&mode=="touch"){
             to=ReadPoint(new Dictionary<string,object>{{"x",from.X},{"y",from.Y+delta}},"x","y");drag=true;
         }
-        int duration=drag?Json.Number(a,"durationMs",100,mode=="touch"?2000:5000,400):40;
+        int duration=drag?Json.Number(a,"durationMs",50,mode=="touch"?2000:10000,400):hover?Json.Number(a,"durationMs",0,5000,humanize?220:0):40;
         var path=drag?GesturePath(a,from,to):new List<Native.Point>{from,to};
         var o=Validate(a);
-        if(!FreshAfterAction(o))throw new Fault("unverified_frame","上次操作后，目标仍只返回旧画面。已阻止重复点击；请检查控件树或等待新帧，不得改点前台窗口或重新启动应用。");
+        if(hover){
+            var start=new Native.Point(X,Y);
+            if(o.Target!=null&&o.Target.Bounds.Contains(start.X,start.Y)&&duration>0)path=GesturePath(a,start,to);
+            else path=GesturePath(a,to,to);
+        }
+        if(!hover&&o.Uses==0&&!FreshAfterAction(o)&&RepeatsLastAction(o,kind,from))throw new Fault("unverified_frame","上次在同一位置的操作后目标画面没有变化，已阻止原地重复操作。请等待新帧、检查控件树或改用其他位置；不要改点前台窗口或重启应用。");
         if(o.Target!=null&&mode!="background")throw new Fault("unsupported","被遮挡窗口仅支持后台消息通道；不会使用触摸或置前窗口兜底。");
-        if(o.Target!=null&&scroll&&!Native.Class(o.Target.Handle).StartsWith("Qt",StringComparison.Ordinal))throw new Fault("unsupported","Covered native wheel input is currently supported only for protected Qt windows. Use visible scrollbar controls for other native windows.");
         var initialTarget=Hit(o,from);DesktopInventory.RequireAutomationAllowed(initialTarget.Pid);foreach(var point in path)if(mode=="background"&&Hit(o,point).Handle!=initialTarget.Handle)throw new Fault("unsupported","后台拖动仅支持同一窗口内部的手势，不执行跨窗口系统拖放。");
         WaitForIdle(generation,initialTarget);
         o=Validate(a);var target=Hit(o,from);Hit(o,to);
@@ -449,35 +833,33 @@ internal sealed class Engine {
         if(expected!=target.Handle.ToInt64().ToString())throw new Fault("wrong_target","声明的目标窗口与观察/落点窗口不一致，未发送输入。请重新列出并观察目标窗口。");
         if(FixtureWindow!=IntPtr.Zero&&target.Handle!=FixtureWindow)throw new Fault("unsupported","隔离测试仅允许操作自建测试窗口。");
         if(Mode!=mode)throw new Fault("mode_changed","执行通道已更换，请重新观察。");
-        lock(sync){observation=null;}
-        var inputFocusBefore=DesktopInventory.ReadForegroundInput();IntPtr foreground=inputFocusBefore.Window;Native.Point cursor;Native.GetCursorPos(out cursor);
-        bool behindForeground=o.Target!=null&&Above(foreground,target.Handle);
+        int uses;lock(sync){uses=++o.Uses;if(!keep||uses>=20)observation=null;}
+        var inputFocusBefore=DesktopInventory.ReadForegroundInput();IntPtr foreground=inputFocusBefore.Window;Native.Point cursor;Native.GetCursorPos(out cursor);uint lastInputBefore=Native.LastInputTick();
+        bool behindForeground=Above(foreground,target.Handle);
+        var family=o.Target!=null?ProcessFamily(target.Pid):null;
         int humanSequence=Human.Sequence;bool delivered=false;
         IntPtr receiver=IntPtr.Zero;Native.Point receiverPoint=new Native.Point();
-        ActivationGuard activationGuard=null;object activationReceipt=null;
-        var companionGuards=new List<ActivationGuard>();
+        object activationReceipt=null;GuardSession session=null;
         X=from.X;Y=from.Y;
+        Native.timeBeginPeriod(1);
         try{
-            if(o.Target!=null){if(actionFrames.Count>=64){actionFrames.Clear();actionWindows.Clear();}actionFrames[target.Handle]=Tuple.Create(target.Pid,o.FrameTimestamp,o.ImageHash);actionWindows[target.Handle]=o.RelatedWindows;}
-            Message=mode=="touch"?"正在执行触摸操作…":"正在执行后台点击…";
+            if(o.Target!=null&&!hover){
+                if(actionFrames.Count>=64){actionFrames.Clear();actionWindows.Clear();actionPoints.Clear();}
+                actionFrames[target.Handle]=Tuple.Create(target.Pid,o.FrameTimestamp,o.ImageHash);actionWindows[target.Handle]=o.RelatedWindows;actionPoints[target.Handle]=Tuple.Create(kind,from);
+            }
+            Message=mode=="touch"?"正在执行触摸操作…":"正在执行后台操作…";
             if(mode=="background"){
-                if(o.Target!=null)activationGuard=new ActivationGuard(target.Handle,true);
-                if(o.Target!=null)companionGuards=ActivationGuard.ProtectRelatedWindows(target.Handle);
-                IntPtr child=ChildAt(target.Handle,from);var p=ClientPoint(child,from);
-                receiver=child;receiverPoint=p;
-                // LPARAM mouse coordinates are signed 16-bit client pixels.
-                if(p.X<short.MinValue||p.X>short.MaxValue||p.Y<short.MinValue||p.Y>short.MaxValue)throw new Fault("unsupported","控件坐标超出窗口消息范围。");
-                if(scroll){
-                    if(activationGuard!=null)activationGuard.UpdatePointer(from,0);
-                    if(from.X<short.MinValue||from.X>short.MaxValue||from.Y<short.MinValue||from.Y>short.MaxValue)throw new Fault("unsupported","滚轮坐标超出窗口消息范围。");
-                    Native.Send(child,Native.MOVE,UIntPtr.Zero,Native.Pack(p.X,p.Y));
-                    Gate(generation);if(Human.Sequence!=humanSequence)throw new Fault("human_busy","检测到你的新输入，滚动已取消。");
-                    Native.Post(child,Native.WHEEL,new UIntPtr(unchecked((uint)(ushort)delta<<16)),Native.Pack(from.X,from.Y));
-                }else{
-                    MessageGesture(child,target,path,drag,duration,count,hold,button,generation,humanSequence,foreground,activationGuard);
-                }
+                if(o.Target!=null)session=AcquireGuards(target);
+                IntPtr child=ChildAt(target.Handle,from);receiver=child;receiverPoint=ClientPoint(child,from);
+                uint receiverPid;Native.GetWindowThreadProcessId(child,out receiverPid);
+                var st=new GestureState{Receiver=child,ReceiverPid=receiverPid,Target=target,Generation=generation,HumanSequence=humanSequence,Foreground=foreground,WasBehind=o.Target!=null&&behindForeground,Family=family,Session=session,LastFull=InputTracker.Now};
+                // Only synthesize WM_ACTIVATE/WM_SETFOCUS on the main window, never on a transient tool popup (which dismisses Qt dropdowns).
+                if(click&&o.Target!=null){if(keyboardReceivers.Count>=64)keyboardReceivers.Clear();keyboardReceivers[target.Handle]=child;if(session!=null&&target.Handle==session.Target)session.EnsureVirtualFocus(child);}
+                if(scroll)Wheel(st,from,delta,deltaX,modifiers,humanize);
+                else if(hover)Hover(st,path,duration,humanize,modifiers);
+                else MessageGesture(st,path,drag,duration,count,hold,button,modifiers,humanize);
                 delivered=true;
-                if(activationGuard!=null)activationReceipt=activationGuard.Receipt();
+                if(session!=null)activationReceipt=session.Main.Receipt();
             }else{
                 try{
                     Touch.Down(from);
@@ -499,26 +881,217 @@ internal sealed class Engine {
                     Touch.Up();delivered=true;
                 }finally{Touch.Cancel();}
             }
-            Thread.Sleep(60);
-            Native.Point after;Native.GetCursorPos(out after);
-            var inputFocusAfter=DesktopInventory.ReadForegroundInput();
-            bool focusChanged=inputFocusAfter.Window!=foreground;
-            bool? keyboardFocusChanged=DesktopInventory.KeyboardFocusChanged(inputFocusBefore,inputFocusAfter);
-            bool raisedAboveForeground=behindForeground&&Above(target.Handle,foreground);
-            bool cursorChanged=Human.Sequence==humanSequence&&(cursor.X!=after.X||cursor.Y!=after.Y);
-            bool externalInput=Human.Sequence!=humanSequence;
-            if(o.Target!=null&&(focusChanged||raisedAboveForeground))Pause("检测到前台窗口标识或层级变化，已暂停；请根据键盘焦点记录核对实际影响。");
-            else if(cursorChanged||(externalInput&&InputConflicts(target)))Pause(externalInput?"检测到目标窗口中的用户输入，已暂停。":"检测到系统指针位置变化，已暂停。");
-            else Message=focusChanged?"输入已送达，前台窗口发生变化；请重新观察后继续。":"输入已送达；请重新观察目标窗口确认结果。";
-            IntPtr over=Native.WindowFromPoint(from);IntPtr overRoot=Native.GetAncestor(over,2);
-            return new{inputDelivered=delivered,businessResultVerified=false,backend=mode,dragCompleted=drag&&delivered,clickCount=count,holdMs=hold,buttonReleased=!MessageButtonHeld,focusChanged=focusChanged,raisedAboveForeground=raisedAboveForeground,backgroundTarget=o.Target!=null,targetOccludedAtPoint=o.Target!=null&&overRoot!=target.Handle,backgroundInterferenceFree=o.Target!=null&&!focusChanged&&!raisedAboveForeground&&!cursorChanged&&!(externalInput&&InputConflicts(target))&&keyboardFocusChanged==false,
-                foregroundWindowChanged=focusChanged,keyboardFocusChanged=keyboardFocusChanged,inputFocusBefore=inputFocusBefore.Export(),inputFocusAfter=inputFocusAfter.Export(),keyboardDeliveryTested=false,
-                activationProtection=activationReceipt,
-                windowId=target.Handle.ToInt64().ToString(),receiverClass=receiver==IntPtr.Zero?null:Native.Class(receiver),receiverPoint=new{x=receiverPoint.X,y=receiverPoint.Y},
-                cursorChangedWithoutHumanInput=cursorChanged,systemPointerBefore=new{x=cursor.X,y=cursor.Y},systemPointerAfter=new{x=after.X,y=after.Y},
-                externalInputDuringAction=externalInput,paused=!Armed};
-        }catch(Exception){Pause("动作中断，已暂停。结果可能未完成，请重新观察。");throw;}
-        finally{foreach(var guard in companionGuards)guard.Dispose();if(activationGuard!=null)activationGuard.Dispose();}
+            Thread.Sleep(25);
+            return Receipt(kind,delivered,mode,o,target,inputFocusBefore,cursor,lastInputBefore,behindForeground,family,humanSequence,activationReceipt,receiver,receiverPoint,new{clickCount=count,holdMs=hold,button=button,modifiers=modifiers,humanize=humanize,dragCompleted=drag&&delivered,observationUses=uses,observationReusable=keep&&uses<20});
+        }catch(Exception error){if(ShouldPause(error,mode))Pause("动作中断，已暂停。结果可能未完成，请重新观察。");throw;}
+        finally{Native.timeEndPeriod(1);if(session!=null)session.EndAction();}
+    }
+    private object Receipt(string kind,bool delivered,string mode,Observation o,ObservedWindow target,DesktopInventory.ForegroundInput inputFocusBefore,Native.Point cursor,uint lastInputBefore,bool behindForeground,HashSet<uint> family,int humanSequence,object activationReceipt,IntPtr receiver,Native.Point receiverPoint,object details){
+        IntPtr foreground=inputFocusBefore.Window;
+        Native.Point after;Native.GetCursorPos(out after);uint lastInputAfter=Native.LastInputTick();
+        var inputFocusAfter=DesktopInventory.ReadForegroundInput();
+        bool focusChanged=inputFocusAfter.Window!=foreground;
+        bool? keyboardFocusChanged=DesktopInventory.KeyboardFocusChanged(inputFocusBefore,inputFocusAfter);
+        bool appTookForeground=false;
+        if(focusChanged&&family!=null){uint pid;Native.GetWindowThreadProcessId(inputFocusAfter.Window,out pid);appTookForeground=family.Contains(pid);}
+        bool raisedAboveForeground=behindForeground&&!focusChanged&&Above(target.Handle,foreground);
+        // Check BOTH RawInput sequence AND kernel GetLastInputInfo tick so normal user mouse motion never races with MainForm's message queue.
+        bool externalInput=Human.Sequence!=humanSequence||(lastInputBefore!=0&&lastInputAfter!=lastInputBefore);
+        bool cursorChanged=!externalInput&&(cursor.X!=after.X||cursor.Y!=after.Y);
+        bool explicitTarget=o==null||o.Target!=null;
+        string suppressedPopup=null;
+        // If a newly spawned child-process popup (e.g. WeChatAppEx) jumped in front while the user wasn't touching input,
+        // tuck it behind the user's window immediately so the user isn't disturbed and the agent receives the new windowId.
+        if(explicitTarget&&appTookForeground&&!externalInput&&inputFocusAfter.Window!=IntPtr.Zero&&inputFocusAfter.Window!=foreground){
+            IntPtr rogue=inputFocusAfter.Window;
+            Native.SetWindowPos(rogue,new IntPtr(1),0,0,0,0,0x0013);
+            Thread.Sleep(20);
+            inputFocusAfter=DesktopInventory.ReadForegroundInput();
+            focusChanged=inputFocusAfter.Window!=foreground;
+            if(!focusChanged){appTookForeground=false;suppressedPopup=rogue.ToInt64().ToString();keyboardFocusChanged=DesktopInventory.KeyboardFocusChanged(inputFocusBefore,inputFocusAfter);}
+        }
+        if(explicitTarget&&(appTookForeground||raisedAboveForeground||(focusChanged&&!externalInput&&family==null)))Pause("检测到目标程序抢占前台或层级，已暂停；请根据键盘焦点记录核对实际影响。");
+        else if(cursorChanged||(externalInput&&InputConflicts(target)))Pause(externalInput?"检测到目标窗口中的用户输入，已暂停。":"检测到系统指针位置变化，已暂停。");
+        else Message=suppressedPopup!=null?"已压回目标新弹出的后台窗口("+suppressedPopup+")；前台保持不变。":focusChanged?"输入已送达；前台由你切换，未受 Agent 影响。":"输入已送达；请重新观察目标窗口确认结果。";
+        IntPtr over=Native.WindowFromPoint(new Native.Point(X,Y));IntPtr overRoot=Native.GetAncestor(over,2);
+        return new{inputDelivered=delivered,businessResultVerified=false,action=kind,backend=mode,details=details,buttonReleased=!MessageButtonHeld,focusChanged=focusChanged,foregroundChangedByUser=focusChanged&&!appTookForeground&&externalInput,targetTookForeground=appTookForeground,suppressedPopupWindowId=suppressedPopup,raisedAboveForeground=raisedAboveForeground,backgroundTarget=explicitTarget,targetOccludedAtPoint=explicitTarget&&overRoot!=target.Handle,
+            backgroundInterferenceFree=explicitTarget&&!appTookForeground&&!raisedAboveForeground&&!cursorChanged&&!(externalInput&&InputConflicts(target))&&(keyboardFocusChanged!=true||(focusChanged&&externalInput)),
+            foregroundWindowChanged=focusChanged,keyboardFocusChanged=keyboardFocusChanged,keyboardDeliveryTested=kind=="type"||kind=="key",
+            activationProtection=activationReceipt,
+            windowId=target.Handle.ToInt64().ToString(),receiverClass=receiver==IntPtr.Zero?null:Native.Class(receiver),receiverPoint=new{x=receiverPoint.X,y=receiverPoint.Y},
+            cursorChangedWithoutHumanInput=cursorChanged,externalInputDuringAction=externalInput,paused=!Armed};
+    }
+    // ---------------- Background keyboard ----------------
+    private ObservedWindow KeyboardTarget(Dictionary<string,object> a){
+        string id=Json.Text(a,"windowId","");long value;
+        if(!long.TryParse(id,out value)||value<=0)throw new Fault("invalid_argument","键盘输入需要 pointer_list_windows 返回的 windowId。");
+        var handle=new IntPtr(value);
+        if(!Native.IsWindow(handle)||!Native.IsWindowVisible(handle)||Native.IsIconic(handle))throw new Fault("window_missing","目标窗口已关闭、不可见或最小化。");
+        if(Native.GetAncestor(handle,2)!=handle||handle==Owner)throw new Fault("invalid_argument","windowId 必须是可见顶层窗口。");
+        uint pid;Native.GetWindowThreadProcessId(handle,out pid);
+        var target=new ObservedWindow{Handle=handle,Pid=pid,Bounds=Bounds(handle),Explicit=true};
+        ValidateTarget(target);
+        if(FixtureWindow!=IntPtr.Zero&&handle!=FixtureWindow)throw new Fault("unsupported","隔离测试仅允许操作自建测试窗口。");
+        return target;
+    }
+    private IntPtr KeyboardReceiver(Dictionary<string,object> a,ObservedWindow target){
+        if(a.ContainsKey("x")||a.ContainsKey("y")){var p=ReadPoint(a,"x","y");if(!target.Bounds.Contains(p.X,p.Y))throw new Fault("offscreen","坐标超出目标窗口。");return ChildAt(target.Handle,p);}
+        IntPtr saved;
+        if(keyboardReceivers.TryGetValue(target.Handle,out saved)&&Native.IsWindow(saved)&&Native.IsWindowVisible(saved)&&Native.GetAncestor(saved,2)==target.Handle)return saved;
+        uint pid;uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
+        var info=new Native.GuiThreadInfo{Size=(uint)Marshal.SizeOf(typeof(Native.GuiThreadInfo))};
+        if(Native.GetGUIThreadInfo(thread,ref info)&&info.Focus!=IntPtr.Zero&&Native.GetAncestor(info.Focus,2)==target.Handle)return info.Focus;
+        return target.Handle;
+    }
+    private static uint NamedKey(string name){
+        switch(name.ToLowerInvariant()){
+        case "enter":case "return":return 0x0D;case "tab":return 0x09;case "esc":case "escape":return 0x1B;
+        case "backspace":case "back":return 0x08;case "delete":case "del":return 0x2E;case "insert":case "ins":return 0x2D;
+        case "home":return 0x24;case "end":return 0x23;case "pageup":case "pgup":return 0x21;case "pagedown":case "pgdn":return 0x22;
+        case "left":case "arrowleft":return 0x25;case "up":case "arrowup":return 0x26;case "right":case "arrowright":return 0x27;case "down":case "arrowdown":return 0x28;
+        case "space":return 0x20;case "capslock":return 0x14;case "apps":case "contextmenu":return 0x5D;case "printscreen":return 0x2C;
+        case "shift":return 0x10;case "ctrl":case "control":return 0x11;case "alt":return 0x12;
+        }
+        if(name.Length>=2&&name.Length<=3&&(name[0]=='F'||name[0]=='f')){int n;if(int.TryParse(name.Substring(1),out n)&&n>=1&&n<=24)return (uint)(0x6F+n);}
+        if(name.Length==4&&name.StartsWith("num",StringComparison.OrdinalIgnoreCase)&&char.IsDigit(name[3]))return (uint)(0x60+(name[3]-'0'));
+        return 0;
+    }
+    internal static KeyStroke ParseCombo(string combo){
+        if(string.IsNullOrEmpty(combo)||combo.Length>40)throw new Fault("invalid_argument","key 必须是 1-40 个字符的组合键，例如 Enter、ctrl+a、shift+Tab。");
+        var parts=new List<string>();
+        if(combo=="+")parts.Add("+");
+        else{
+            string body=combo;bool plusKey=combo.EndsWith("++");if(plusKey)body=combo.Substring(0,combo.Length-2);
+            foreach(var piece in body.Split('+'))if(piece.Trim().Length>0)parts.Add(piece.Trim());
+            if(plusKey)parts.Add("+");
+        }
+        if(parts.Count==0)throw new Fault("invalid_argument","无效的组合键："+combo);
+        var stroke=new KeyStroke();
+        for(int i=0;i<parts.Count-1;i++){int bit=ModifierBit(parts[i]);if(bit==0)throw new Fault("invalid_argument","未知修饰键："+parts[i]);stroke.Modifiers|=bit;}
+        string key=parts[parts.Count-1];
+        uint vk=NamedKey(key);
+        if(vk==0&&key.Length==1){
+            short scan=Native.VkKeyScan(key[0]);
+            if(scan==-1)throw new Fault("unsupported","当前键盘布局无法直接按出 \""+key+"\"；请改用 type 输入文字。");
+            vk=(uint)(scan&0xFF);int shifts=(scan>>8)&7;if((shifts&1)!=0)stroke.Modifiers|=1;if((shifts&2)!=0)stroke.Modifiers|=2;if((shifts&4)!=0)stroke.Modifiers|=4;
+            stroke.Char=key[0];
+        }
+        if(vk==0){int bit=ModifierBit(key);if(bit!=0)vk=bit==1?0x10u:bit==2?0x11u:bit==4?0x12u:0x5Bu;}
+        if(vk==0)throw new Fault("invalid_argument","未知按键："+key);
+        stroke.Vk=vk;return stroke;
+    }
+    private static bool Extended(uint vk){return vk==0x2D||vk==0x2E||vk==0x24||vk==0x23||vk==0x21||vk==0x22||(vk>=0x25&&vk<=0x28)||vk==0x6F||vk==0x90||vk==0x2C||vk==0x5B||vk==0x5C||vk==0x5D;}
+    private static IntPtr KeyLParam(uint vk,bool up,bool alt){
+        uint scan=Native.MapVirtualKey(vk,0)&0xFF;
+        uint value=1u|(scan<<16)|(Extended(vk)?1u<<24:0)|(alt?1u<<29:0)|(up?0xC0000000u:0);
+        return new IntPtr(unchecked((int)value));
+    }
+    private static char CharFor(uint vk,int modifiers,char explicitChar){
+        if((modifiers&(4|8))!=0)return '\0';
+        if((modifiers&2)!=0){
+            if(vk>='A'&&vk<='Z')return (char)(vk-'A'+1);
+            if(vk==0x0D)return '\n';if(vk==0x08)return (char)0x7F;return '\0';
+        }
+        switch(vk){case 0x0D:return '\r';case 0x09:return '\t';case 0x08:return '\b';case 0x1B:return (char)0x1B;case 0x20:return ' ';}
+        if(explicitChar!='\0')return explicitChar;
+        if(vk>='A'&&vk<='Z')return (modifiers&1)!=0?(char)vk:char.ToLowerInvariant((char)vk);
+        if(vk>='0'&&vk<='9'&&(modifiers&1)==0)return (char)vk;
+        return '\0';
+    }
+    private static bool IsQt(IntPtr window){return Native.Class(window).StartsWith("Qt",StringComparison.Ordinal);}
+    private void Stroke(GestureState st,KeyStroke stroke,bool qt,bool humanize,List<uint> held){
+        int mods=stroke.Modifiers;bool alt=(mods&4)!=0;int current=0;
+        // Shift/Ctrl get real key messages; Alt/Win stay virtual so DefWindowProc never enters menu mode in the background window.
+        foreach(var pair in new[]{new{bit=2,vk=0x11u},new{bit=1,vk=0x10u},new{bit=4,vk=0x12u},new{bit=8,vk=0x5Bu}}){
+            if((mods&pair.bit)==0||pair.vk==stroke.Vk)continue;
+            current|=pair.bit;if(st.Session!=null)st.Session.SetModifiers(current);
+            if(pair.bit<=2){Native.Post(st.Receiver,alt?Native.SYSKEYDOWN:Native.KEYDOWN,new UIntPtr(pair.vk),KeyLParam(pair.vk,false,alt));held.Add(pair.vk);}
+        }
+        if(st.Session!=null)st.Session.SetModifiers(mods);
+        CheckGesture(st,false);
+        // Native Win32 multiline EDIT controls ignore Ctrl+A in WM_KEYDOWN; EM_SETSEL selects all reliably.
+        string cls=Native.Class(st.Receiver);
+        bool isEdit=cls.Equals("Edit",StringComparison.OrdinalIgnoreCase)||cls.IndexOf(".EDIT.",StringComparison.OrdinalIgnoreCase)>=0;
+        if(isEdit&&mods==2&&stroke.Vk=='A'){EmitRaw(st,0x00B1u,0,new IntPtr(-1));WaitMs(st,10);}
+        // Post keystrokes through the thread queue so PreProcessMessage / TranslateAccelerator / Qt filters all run.
+        // TranslateMessage is hooked while virtual Ctrl/Alt/Win are active so it won't emit spurious WM_CHAR.
+        Native.Post(st.Receiver,alt?Native.SYSKEYDOWN:Native.KEYDOWN,new UIntPtr(stroke.Vk),KeyLParam(stroke.Vk,false,alt));
+        if(!qt&&(mods&(2|4|8))==0){
+            char ch=CharFor(stroke.Vk,mods,stroke.Char);
+            if(ch=='\r'||ch=='\t'||ch=='\b'){} /* TranslateMessage generates WM_CHAR from posted WM_KEYDOWN */
+            else if(ch!='\0'&&stroke.Char!='\0'){}
+        }
+        WaitMs(st,humanize?30+random.Next(50):12);
+        Native.Post(st.Receiver,alt?Native.SYSKEYUP:Native.KEYUP,new UIntPtr(stroke.Vk),KeyLParam(stroke.Vk,true,alt));
+        for(int i=held.Count-1;i>=0;i--){
+            uint vk=held[i];Native.Post(st.Receiver,alt?Native.SYSKEYUP:Native.KEYUP,new UIntPtr(vk),KeyLParam(vk,true,alt));held.RemoveAt(i);
+        }
+        // Wait for the target UI thread to actually dequeue and process WM_KEYDOWN/WM_KEYUP before clearing virtual modifiers.
+        if(st.Session!=null)st.Session.Main.WaitQueueDrain(1500);
+        else WaitMs(st,25);
+        if(st.Session!=null)st.Session.SetModifiers(0);
+    }
+    private object Keyboard(Dictionary<string,object> a,bool text){
+        int generation=Interlocked.CompareExchange(ref cancelGeneration,0,0);Gate(generation);
+        TryClearHeld();
+        if(Touch.Active||MessageButtonHeld)throw new Fault("contact_unreleased","仍有未确认释放的按键或触点。");
+        if(Mode!="background")throw new Fault("unsupported","后台键盘只支持后台消息模式。");
+        var target=KeyboardTarget(a);
+        string content=null;var strokes=new List<KeyStroke>();int repeat=1;
+        if(text){
+            content=Json.Text(a,"text","");
+            if(content.Length==0||content.Length>10000)throw new Fault("invalid_argument","text 必须是 1-10000 个字符。");
+        }else{
+            object list;
+            if(a.TryGetValue("keys",out list)){
+                var items=list as System.Collections.IList;if(items==null||items.Count==0||items.Count>50)throw new Fault("invalid_argument","keys 必须是 1-50 个组合键字符串。");
+                foreach(object item in items){var s=item as string;if(s==null)throw new Fault("invalid_argument","keys 只能包含字符串。");strokes.Add(ParseCombo(s));}
+            }else strokes.Add(ParseCombo(Json.Text(a,"key","")));
+            int extra=ModifierMask(a);foreach(var s in strokes)s.Modifiers|=extra;
+            repeat=Json.Number(a,"repeat",1,100,1);
+        }
+        string newline=Json.Text(a,"newline","shift+enter");
+        KeyStroke newlineStroke=null;
+        if(newline!="char")newlineStroke=ParseCombo(newline=="enter"?"Enter":newline);
+        int interval=Json.Number(a,"intervalMs",0,1000,0);bool humanize=Json.Flag(a,"humanize",false);
+        var receiver=KeyboardReceiver(a,target);
+        WaitForIdle(generation,target);
+        var inputFocusBefore=DesktopInventory.ReadForegroundInput();IntPtr foreground=inputFocusBefore.Window;Native.Point cursor;Native.GetCursorPos(out cursor);uint lastInputBefore=Native.LastInputTick();
+        bool behindForeground=Above(foreground,target.Handle);var family=ProcessFamily(target.Pid);int humanSequence=Human.Sequence;
+        uint receiverPid;Native.GetWindowThreadProcessId(receiver,out receiverPid);
+        GuardSession session=null;object activationReceipt=null;int sent=0;var held=new List<uint>();
+        bool qt=IsQt(receiver)||IsQt(target.Handle);
+        GestureState st=null;
+        Message="正在后台输入…";
+        Native.timeBeginPeriod(1);
+        try{
+            session=AcquireGuards(target);session.Main.SetKeys(true);session.EnsureVirtualFocus(receiver);
+            st=new GestureState{Receiver=receiver,ReceiverPid=receiverPid,Target=target,Generation=generation,HumanSequence=humanSequence,Foreground=foreground,WasBehind=behindForeground,Family=family,Session=session,LastFull=InputTracker.Now};
+            if(text){
+                for(int i=0;i<content.Length;i++){
+                    char c=content[i];
+                    CheckGesture(st,false);
+                    if(c=='\r'){if(i+1<content.Length&&content[i+1]=='\n')continue;c='\n';}
+                    if(c=='\n'&&newlineStroke!=null)Stroke(st,newlineStroke,qt,humanize,held);
+                    else Native.Post(st.Receiver,Native.CHAR,new UIntPtr(c=='\n'?'\r':c),new IntPtr(1));
+                    sent++;
+                    int wait=humanize?Math.Max(interval,25+random.Next(75)):interval;
+                    if(wait>0&&i+1<content.Length)WaitMs(st,wait);
+                }
+                session.Main.WaitQueueDrain(2500);
+            }else{
+                for(int r=0;r<repeat;r++)foreach(var stroke in strokes){Stroke(st,stroke,qt,humanize,held);sent++;if(interval>0||humanize)WaitMs(st,humanize?Math.Max(interval,40+random.Next(60)):interval);}
+            }
+            Drain(st,FlushTimeoutMs);
+            activationReceipt=session.Main.Receipt();
+        }catch(Exception error){
+            if(st!=null)foreach(var vk in held)try{Native.PostMessage(receiver,Native.KEYUP,new UIntPtr(vk),KeyLParam(vk,true,false));}catch(Exception){}
+            if(ShouldPause(error,"background"))Pause("键盘输入中断，已暂停。部分内容可能已输入，请重新观察。");
+            throw;
+        }finally{Native.timeEndPeriod(1);if(session!=null)session.EndAction();}
+        if(keyboardReceivers.Count>=64)keyboardReceivers.Clear();keyboardReceivers[target.Handle]=receiver;
+        Thread.Sleep(20);
+        return Receipt(text?"type":"key",true,"background",null,target,inputFocusBefore,cursor,lastInputBefore,behindForeground,family,humanSequence,activationReceipt,receiver,new Native.Point(),new{units=sent,qtKeyRouting=qt,delivery="window-message"});
     }
 }
 }

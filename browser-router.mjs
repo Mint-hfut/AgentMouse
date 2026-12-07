@@ -20,14 +20,17 @@ export function browserRouter(nativeCall) {
         const tabId = Number(request.windowId.slice(8)), result = await browserCall({ method: 'observe', tabId });
         browserObservations.clear(); browserObservations.set(result.observationId, tabId); return { ok: true, result };
       }
+      if (['type', 'key'].includes(request.method) && /^browser:\d+$/.test(request.windowId || '')) {
+        const tabId = Number(request.windowId.slice(8));
+        return { ok: true, result: await browserCall({ ...request, tabId }) };
+      }
       if (request.observationId?.startsWith('browser-')) {
         const tabId = browserObservations.get(request.observationId);
         if (!tabId) return { ok: false, error: { code: 'stale_observation', message: 'Observe the browser tab again.' } };
         if (request.windowId !== 'browser:' + tabId) return { ok: false, error: { code: 'wrong_target', message: 'The declared windowId does not match the observed browser tab. No input was sent.' } };
-        browserObservations.delete(request.observationId);
+        if (request.keepObservation !== true) browserObservations.delete(request.observationId);
         return { ok: true, result: await browserCall({ ...request, tabId }) };
       }
-      if (request.method === 'move' && request.observationId) return { ok: false, error: { code: 'unsupported', message: 'Window-message hover is not supported. Use a browser: observation or update logical Agent coordinates without observationId.' } };
       if (request.method === 'pause') {
         const native = nativeCall(request);
         let browserError;

@@ -11,7 +11,8 @@ internal sealed class MainForm : Form {
     private readonly Button stop=new Button();
     private readonly ToolTip details=new ToolTip();
     private readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
-    private bool hotkey;
+    private bool hotkey,hiddenIdle,everArmed;
+    private long pausedAt;
 
     internal MainForm(string pipe){
         server=new Transport(engine,pipe);
@@ -41,7 +42,28 @@ internal sealed class MainForm : Form {
 
         timer.Interval=33;
         timer.Tick+=delegate{
-            state.Text=!engine.InputMonitoringReady?"输入监测不可用":engine.Armed?"正在操作":"已暂停";
+            if(engine.Armed){
+                everArmed=true;pausedAt=0;
+                if(engine.Busy){
+                    if(hiddenIdle){PositionInCorner();Native.ShowWindow(Handle,4);hiddenIdle=false;}
+                }else if(engine.IdleSeconds>120.0){
+                    // Only auto-pause after 2 full minutes with no tool calls (task truly ended).
+                    engine.Pause("空闲超时，已自动暂停。");
+                }else if(!hiddenIdle&&engine.IdleSeconds>5.0){
+                    // Hide the floating window between LLM turns WITHOUT disarming, so thinking >5s never interrupts the agent.
+                    Native.ShowWindow(Handle,0);
+                    hiddenIdle=true;
+                }
+            }else if(everArmed&&!engine.Busy&&!engine.Stopped){
+                if(pausedAt==0)pausedAt=InputTracker.Now;
+                if(!hiddenIdle&&InputTracker.Milliseconds(pausedAt)>600){
+                    Native.ShowWindow(Handle,0);
+                    hiddenIdle=true;
+                }else if(hiddenIdle&&engine.IdleSeconds>300.0){
+                    Close();return;
+                }
+            }
+            state.Text=!engine.InputMonitoringReady?"输入监测不可用":engine.Busy?"正在操作":engine.Armed?"待命中":"已暂停";
             if(state.AccessibleDescription!=engine.Message){
                 state.AccessibleDescription=engine.Message;
                 details.SetToolTip(state,engine.Message+"\n"+engine.PauseShortcut+" 暂停");

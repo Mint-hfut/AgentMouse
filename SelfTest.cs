@@ -96,11 +96,19 @@ internal static class SelfTest {
         protected override CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=0x20;return p;}}
     }
     private sealed class ReleaseProbe : Control {
-        internal int DownDelay,UpDelay,Downs,Ups,Cancels;
+        internal int DownDelay,UpDelay,Downs,Ups,Cancels,MiddleDowns,X1Downs,DoubleClicks,Moves,Wheels,HWheels;
+        internal readonly List<Point> MovePoints=new List<Point>();
+        internal uint LastClickFlags;
         internal readonly ManualResetEventSlim Pressed=new ManualResetEventSlim(),Released=new ManualResetEventSlim();
         protected override void WndProc(ref System.Windows.Forms.Message m){
-            if(m.Msg==Native.LEFTDOWN){Downs++;Thread.Sleep(DownDelay);Capture=true;Pressed.Set();return;}
+            if(m.Msg==Native.LEFTDOWN){Downs++;LastClickFlags=(uint)m.WParam.ToInt64();Thread.Sleep(DownDelay);Capture=true;Pressed.Set();return;}
+            if(m.Msg==Native.LEFTDOUBLE){DoubleClicks++;Downs++;LastClickFlags=(uint)m.WParam.ToInt64();Capture=true;return;}
             if(m.Msg==Native.LEFTUP){Ups++;if(Ups==1)Thread.Sleep(UpDelay);Capture=false;Released.Set();return;}
+            if(m.Msg==Native.MIDDLEDOWN){MiddleDowns++;return;}
+            if(m.Msg==Native.XDOWN){if((((uint)m.WParam.ToInt64()>>16)&0xFFFF)==1)X1Downs++;return;}
+            if(m.Msg==Native.MOVE){Moves++;int lp=m.LParam.ToInt32();MovePoints.Add(new Point((short)(lp&0xFFFF),(short)((lp>>16)&0xFFFF)));return;}
+            if(m.Msg==Native.WHEEL){Wheels++;return;}
+            if(m.Msg==Native.HWHEEL){HWheels++;return;}
             if(m.Msg==Native.CANCELMODE){Cancels++;Capture=false;}
             base.WndProc(ref m);
         }
@@ -189,26 +197,34 @@ internal static class SelfTest {
         }
     }
     internal static int MessageFailures(){
-        PracticeForm form=null;ReleaseProbe probe=null;var ready=new ManualResetEventSlim();Exception startup=null;
+        PracticeForm form=null;ReleaseProbe probe=null;TextBox editor=null;bool sawVirtualCtrl=false;var ready=new ManualResetEventSlim();Exception startup=null;
         IntPtr foreground=Native.GetForegroundWindow();Native.Point before,after;Native.GetCursorPos(out before);
         var ui=new Thread(delegate(){try{
             form=new PracticeForm(new Engine()){NoActivate=true,ShowInTaskbar=false,Text="AgentMouse release fixture"};
             probe=new ReleaseProbe{Bounds=new Rectangle(20,220,180,50)};form.Controls.Add(probe);
+            editor=new TextBox{Multiline=true,Bounds=new Rectangle(210,220,160,80)};
+            editor.KeyDown+=delegate(object s,KeyEventArgs ke){if(ke.Control&&ke.KeyCode==Keys.A)sawVirtualCtrl=true;};
+            form.Controls.Add(editor);
             form.Shown+=delegate{Native.SetWindowPos(form.Handle,new IntPtr(1),0,0,0,0,0x13);ready.Set();};Application.Run(form);
         }catch(Exception error){startup=error;ready.Set();}});ui.IsBackground=true;ui.SetApartmentState(ApartmentState.STA);ui.Start();
         if(!ready.Wait(7000)||startup!=null)throw new Exception("Release fixture startup failed",startup);
+        int savedFlush=Engine.FlushTimeoutMs;
         try{
-            foreach(string scenario in new[]{"down-timeout","up-timeout","pause","controller-exit"}){
-                form.Invoke((Action)delegate{probe.DownDelay=scenario=="down-timeout"?700:0;probe.UpDelay=scenario=="up-timeout"?700:0;probe.Downs=probe.Ups=probe.Cancels=0;probe.Pressed.Reset();probe.Released.Reset();});
-                var engine=new Engine{Armed=true,FixtureWindow=form.Handle};
+            foreach(string scenario in new[]{"delayed-up-recovers","down-timeout","up-timeout","pause","controller-exit"}){
+                bool hardTimeout=scenario.EndsWith("timeout");
+                Engine.FlushTimeoutMs=hardTimeout?180:3000;
+                form.Invoke((Action)delegate{probe.DownDelay=scenario=="down-timeout"?1600:0;probe.UpDelay=scenario=="up-timeout"?1600:scenario=="delayed-up-recovers"?450:0;probe.Downs=probe.Ups=probe.Cancels=0;probe.Pressed.Reset();probe.Released.Reset();});
+                var engine=new Engine{Armed=true,InputMonitoringReady=true,FixtureWindow=form.Handle};
                 Native.Rect bounds;Native.GetWindowRect(form.Handle,out bounds);uint pid;Native.GetWindowThreadProcessId(form.Handle,out pid);
                 var desktop=SystemInformation.VirtualScreen;
-                var observation=new Observation{Token=Guid.NewGuid().ToString("N"),At=InputTracker.Now,Bounds=new Native.Rect{Left=desktop.Left,Top=desktop.Top,Right=desktop.Right,Bottom=desktop.Bottom},Target=new ObservedWindow{Handle=form.Handle,Pid=pid,Bounds=bounds},FrameTimestamp=1};
-                // Inject only the owned fixture's observation to separate input failure tests from WGC/UIA.
+                var observation=new Observation{Token=Guid.NewGuid().ToString("N"),At=InputTracker.Now,Bounds=new Native.Rect{Left=desktop.Left,Top=desktop.Top,Right=desktop.Right,Bottom=desktop.Bottom},Target=new ObservedWindow{Handle=form.Handle,Pid=pid,Bounds=bounds,Explicit=true},FrameTimestamp=1};
                 typeof(Engine).GetField("observation",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).SetValue(engine,observation);
                 var point=new Native.Point(80,25);Native.ClientToScreen(probe.Handle,ref point);
-                var request=new Dictionary<string,object>{{"method","click"},{"windowId",form.Handle.ToInt64().ToString()},{"observationId",observation.Token},{"x",point.X},{"y",point.Y},{"holdMs",scenario.EndsWith("timeout")?0:1500}};
-                if(scenario.EndsWith("timeout")){
+                var request=new Dictionary<string,object>{{"method","click"},{"windowId",form.Handle.ToInt64().ToString()},{"observationId",observation.Token},{"x",point.X},{"y",point.Y},{"holdMs",hardTimeout||scenario=="delayed-up-recovers"?0:1500}};
+                if(scenario=="delayed-up-recovers"){
+                    var ok=Obj(engine.Dispatch(request));
+                    Assert((bool)ok["inputDelivered"]&&(bool)ok["buttonReleased"]&&engine.Armed&&!engine.MessageButtonHeld,"Responsive slow UP handler should succeed without locking controller");
+                }else if(hardTimeout){
                     Expect("button_release_unconfirmed",()=>engine.Dispatch(request));
                     Assert(!engine.Armed&&engine.MessageButtonHeld,"Uncertain release was reported as safe");
                     engine.Armed=true;Expect("contact_unreleased",()=>engine.Dispatch(request));
@@ -224,11 +240,65 @@ internal static class SelfTest {
                     }
                 }
                 Assert(probe.Released.Wait(4000),"Target did not process an UP after "+scenario);
-                form.Invoke((Action)delegate{Assert(!probe.Capture,"Target retained mouse capture after "+scenario);Assert(probe.Downs==1,"DOWN was replayed after "+scenario);if(scenario.EndsWith("timeout"))Assert(probe.Cancels>=2,"Missing ordered cancellation after "+scenario);});
+                form.Invoke((Action)delegate{Assert(!probe.Capture,"Target retained mouse capture after "+scenario);Assert(probe.Downs==1,"DOWN was replayed after "+scenario);if(hardTimeout)Assert(probe.Cancels>=2,"Missing ordered cancellation after "+scenario);});
+                if(hardTimeout){
+                    Engine.FlushTimeoutMs=3000;
+                    engine.Dispatch(new Dictionary<string,object>{{"method","enable"}});
+                    Assert(engine.Armed&&!engine.MessageButtonHeld,"Controller did not auto-recover after stalled receiver drained");
+                }
+                engine.Shutdown();
             }
+            Engine.FlushTimeoutMs=3000;
+            // Verify full background mouse + humanized drag + background keyboard on owned fixture.
+            var full=new Engine{Armed=true,InputMonitoringReady=true,FixtureWindow=form.Handle};
+            try{
+                form.Invoke((Action)delegate{probe.DownDelay=probe.UpDelay=probe.Downs=probe.Ups=probe.DoubleClicks=probe.MiddleDowns=probe.X1Downs=probe.Moves=probe.Wheels=probe.HWheels=0;probe.MovePoints.Clear();editor.Text="";});
+                Native.Rect bounds;Native.GetWindowRect(form.Handle,out bounds);uint pid;Native.GetWindowThreadProcessId(form.Handle,out pid);
+                var desktop=SystemInformation.VirtualScreen;
+                var obs=new Observation{Token="full-obs",At=InputTracker.Now,Bounds=new Native.Rect{Left=desktop.Left,Top=desktop.Top,Right=desktop.Right,Bottom=desktop.Bottom},Target=new ObservedWindow{Handle=form.Handle,Pid=pid,Bounds=bounds,Explicit=true},FrameTimestamp=1};
+                typeof(Engine).GetField("observation",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).SetValue(full,obs);
+                string wid=form.Handle.ToInt64().ToString();
+                var p1=new Native.Point(20,25);Native.ClientToScreen(probe.Handle,ref p1);
+                var p2=new Native.Point(150,25);Native.ClientToScreen(probe.Handle,ref p2);
+                var ep=new Native.Point(30,20);Native.ClientToScreen(editor.Handle,ref ep);
+                full.Dispatch(new Dictionary<string,object>{{"method","move"},{"windowId",wid},{"observationId","full-obs"},{"x",p1.X},{"y",p1.Y},{"keepObservation",true}});
+                full.Dispatch(new Dictionary<string,object>{{"method","click"},{"windowId",wid},{"observationId","full-obs"},{"x",p1.X},{"y",p1.Y},{"button","middle"},{"keepObservation",true}});
+                full.Dispatch(new Dictionary<string,object>{{"method","click"},{"windowId",wid},{"observationId","full-obs"},{"x",p1.X},{"y",p1.Y},{"button","x1"},{"keepObservation",true}});
+                full.Dispatch(new Dictionary<string,object>{{"method","click"},{"windowId",wid},{"observationId","full-obs"},{"x",p1.X},{"y",p1.Y},{"clickCount",3},{"modifiers",new object[]{"ctrl","shift"}},{"keepObservation",true}});
+                full.Dispatch(new Dictionary<string,object>{{"method","scroll"},{"windowId",wid},{"observationId","full-obs"},{"x",p1.X},{"y",p1.Y},{"delta",-120},{"deltaX",120},{"keepObservation",true}});
+                full.Dispatch(new Dictionary<string,object>{{"method","drag"},{"windowId",wid},{"observationId","full-obs"},{"x",p1.X},{"y",p1.Y},{"toX",p2.X},{"toY",p2.Y},{"durationMs",160},{"humanize",true},{"keepObservation",true}});
+                full.Dispatch(new Dictionary<string,object>{{"method","click"},{"windowId",wid},{"observationId","full-obs"},{"x",ep.X},{"y",ep.Y}});
+                full.Dispatch(new Dictionary<string,object>{{"method","type"},{"windowId",wid},{"text","你好 AgentMouse\nLine2"},{"newline","char"}});
+                string typed="";form.Invoke((Action)delegate{typed=editor.Text;});
+                Assert(typed.Contains("你好 AgentMouse")&&typed.Contains("Line2"),"Background type failed: got '"+typed+"'");
+                full.Dispatch(new Dictionary<string,object>{{"method","key"},{"windowId",wid},{"keys",new object[]{"ctrl+a","Backspace"}}});
+                string afterClear="";form.Invoke((Action)delegate{afterClear=editor.Text;});
+                Assert(afterClear=="","Background ctrl+a + Backspace failed: remaining '"+afterClear+"'");
+                Assert(sawVirtualCtrl,"Target KeyDown did not see virtual Ctrl modifier");
+                form.Invoke((Action)delegate{
+                    Assert(probe.MiddleDowns==1&&probe.X1Downs==1,"Middle/X1 clicks did not arrive");
+                    Assert(probe.DoubleClicks==1&&probe.Downs>=4,"Triple click + drag did not arrive");
+                    Assert(probe.Wheels==1&&probe.HWheels==1,"Vertical/horizontal wheel did not arrive");
+                    Assert(probe.Moves>=6,"Hover + humanized drag did not deliver multiple moves");
+                });
+                // Verify persistent multi-request pipe connection.
+                string pipe="agentmouse-persist-"+Guid.NewGuid();
+                using(var server=new Transport(full,pipe)){
+                    server.Start();
+                    using(var client=new System.IO.Pipes.NamedPipeClientStream(".",pipe,System.IO.Pipes.PipeDirection.InOut)){
+                        client.Connect(2000);
+                        using(var w=new StreamWriter(client,new System.Text.UTF8Encoding(false),4096,true){AutoFlush=true})
+                        using(var r=new StreamReader(client,new System.Text.UTF8Encoding(false),false,4096,true)){
+                            w.WriteLine("{\"method\":\"status\"}");var r1=Json.Read(r.ReadLine());
+                            w.WriteLine("{\"method\":\"status\"}");var r2=Json.Read(r.ReadLine());
+                            Assert(Json.Flag(r1,"ok",false)&&Json.Flag(r2,"ok",false),"Persistent pipe failed second request");
+                        }
+                    }
+                }
+            }finally{full.Shutdown();}
             Native.GetCursorPos(out after);Assert(Native.GetForegroundWindow()==foreground&&before.X==after.X&&before.Y==after.Y,"Release fixtures changed foreground/cursor");
-            Console.WriteLine("PASS native release failures: delayed DOWN, delayed UP, pause during hold, controller exit during hold; no repeated DOWN, queued cancel/UP processed, target capture released, uncertainty blocks new input; own windows only.");return 0;
-        }finally{if(form!=null&&!form.IsDisposed)form.Invoke((Action)delegate{form.Close();});ui.Join(3000);}
+            Console.WriteLine("PASS native release failures, modal recovery, background keyboard (Chinese+shortcuts), full mouse (hover/middle/x1/triple/hwheel/humanized drag) and persistent pipe; own windows only.");return 0;
+        }finally{Engine.FlushTimeoutMs=savedFlush;if(form!=null&&!form.IsDisposed)form.Invoke((Action)delegate{form.Close();});ui.Join(3000);}
     }
     internal static int ProbeBackgroundCapture(string processName,string directory,string title=""){
         var candidates=Engine.Windows(IntPtr.Zero).FindAll(w=>string.Equals(w.ProcessName,processName,StringComparison.OrdinalIgnoreCase)&&(title==""||w.Name.Contains(title)));
@@ -328,7 +398,24 @@ internal static class SelfTest {
         Expect("paused",()=>e.Dispatch(Json.Read("{\"method\":\"click\",\"x\":0,\"y\":0}")));
         Expect("request_too_large",()=>Transport.ReadLine(new StringReader("abcdef\n"),5));
         Expect("incomplete_request",()=>Transport.ReadLine(new StringReader("abc"),5));
-        Console.WriteLine("PASS visibility, independent Agent coordinates, input tracking, x64 layouts, request validation and paused-action rejection; no GUI or input was started");return 0;
+        var combo=Engine.ParseCombo("ctrl+shift+F5");Assert(combo.Vk==0x74&&combo.Modifiers==3,"Combo parsing failed");
+        var plusCombo=Engine.ParseCombo("ctrl++");Assert((plusCombo.Modifiers&2)!=0&&plusCombo.Char=='+',"Plus combo parsing failed");
+        var traj=Motion.Trajectory(new List<Native.Point>{new Native.Point(0,0),new Native.Point(200,0)},300,true,new Random(7));
+        Assert(traj.Count>=15&&traj[0].P.X==0&&traj[traj.Count-1].P.X==200&&traj[traj.Count-1].P.Y==0,"Humanized trajectory endpoints/density failed");
+        Assert(traj.Exists(s=>s.P.X>200),"Humanized trajectory did not include overshoot");
+        if(Ocr.Available){
+            using(var sample=new Bitmap(420,120,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using(var g=Graphics.FromImage(sample))
+            using(var font=new Font("Microsoft YaHei UI",26,FontStyle.Regular,GraphicsUnit.Pixel)){
+                g.Clear(Color.White);
+                g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.DrawString("QQ邮箱 文件传输助手",font,Brushes.Black,20,35);
+                var exact=Ocr.Recognize(sample,100,200,"文件传输助手");
+                var ocr=Ocr.Recognize(sample,100,200,"QQ邮箱");
+                Assert(exact.matches.Count>=1&&!exact.matches[0].fuzzy&&ocr.matches.Count>=1&&ocr.matches[0].x>=110&&ocr.matches[0].x<=260&&ocr.matches[0].y>=220&&ocr.matches[0].y<=290,"Local Windows OCR failed: exact="+exact.matches.Count+" fuzzy="+ocr.matches.Count);
+            }
+        }
+        Console.WriteLine("PASS visibility, independent Agent coordinates, input tracking, x64 layouts, humanized motion, key combo parser, local Windows OCR ("+Ocr.Available+"), request validation and paused-action rejection; no GUI or input was started");return 0;
     }
     private static readonly List<object> checks=new List<object>();
     private static int failures;

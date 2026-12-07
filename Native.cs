@@ -7,6 +7,10 @@ internal static class Native {
     internal const uint MOVE=0x200, LEFTDOWN=0x201, LEFTUP=0x202, RIGHTDOWN=0x204, RIGHTUP=0x205;
     internal const uint LEFTDOUBLE=0x203,RIGHTDOUBLE=0x206;
     internal const uint WHEEL=0x20a, CANCELMODE=0x1f;
+    internal const uint ACTIVATE=0x0006,SETFOCUS=0x0007;
+    internal const uint MIDDLEDOWN=0x207,MIDDLEUP=0x208,MIDDLEDOUBLE=0x209,XDOWN=0x20B,XUP=0x20C,XDOUBLE=0x20D,HWHEEL=0x20E;
+    internal const uint KEYDOWN=0x100,KEYUP=0x101,CHAR=0x102,SYSKEYDOWN=0x104,SYSKEYUP=0x105;
+    internal enum Delivery {Done,Pending}
     internal const uint INRANGE=2, INCONTACT=4, DOWN=0x10000, UPDATE=0x20000, UP=0x40000, CANCELED=0x8000;
     [StructLayout(LayoutKind.Sequential)] internal struct Point { public int X,Y; public Point(int x,int y){X=x;Y=y;} }
     [StructLayout(LayoutKind.Sequential)] internal struct Rect {
@@ -79,7 +83,14 @@ internal static class Native {
     [DllImport("user32.dll",SetLastError=true)] internal static extern bool RegisterRawInputDevices(RawDevice[] devices,uint count,uint size);
     [DllImport("user32.dll")] internal static extern uint GetRawInputData(IntPtr input,uint command,IntPtr data,ref uint size,uint headerSize);
     [DllImport("user32.dll")] internal static extern bool RegisterHotKey(IntPtr w,int id,uint modifiers,uint key);
+    [StructLayout(LayoutKind.Sequential)] internal struct LastInputInfo { public uint Size,Time; }
+    [DllImport("user32.dll")] internal static extern bool GetLastInputInfo(ref LastInputInfo info);
+    internal static uint LastInputTick(){var i=new LastInputInfo{Size=8};return GetLastInputInfo(ref i)?i.Time:0;}
     [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr w,int id);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern short VkKeyScan(char c);
+    [DllImport("user32.dll")] internal static extern uint MapVirtualKey(uint code,uint type);
+    [DllImport("winmm.dll")] internal static extern uint timeBeginPeriod(uint period);
+    [DllImport("winmm.dll")] internal static extern uint timeEndPeriod(uint period);
     internal static string Title(IntPtr w){var b=new StringBuilder(512);GetWindowText(w,b,b.Capacity);return b.ToString();}
     internal static string Class(IntPtr w){var b=new StringBuilder(256);GetClassName(w,b,b.Capacity);return b.ToString();}
     internal static IntPtr Pack(int x,int y){return new IntPtr(unchecked((int)(((uint)(ushort)y<<16)|(ushort)x)));}
@@ -90,6 +101,33 @@ internal static class Native {
     }
     internal static void Post(IntPtr w,uint msg,UIntPtr wp,IntPtr lp){
         if(!PostMessage(w,msg,wp,lp))throw new Fault("delivery_failed","窗口消息未能排队："+Marshal.GetLastWin32Error());
+    }
+    private static bool Hung(IntPtr w){IntPtr root=GetAncestor(w,2);return IsHungAppWindow(root==IntPtr.Zero?w:root);}
+    /// <summary>
+    /// Sends a message synchronously. A timeout on a responsive window means the message is queued or its handler is
+    /// still running (modal dialog, popup menu, drag loop); it is reported as Pending instead of lost.
+    /// </summary>
+    internal static Delivery Deliver(IntPtr w,uint msg,UIntPtr wp,IntPtr lp,uint timeout=200){
+        UIntPtr result;
+        if(SendMessageTimeout(w,msg,wp,lp,2,timeout,out result)!=IntPtr.Zero)return Delivery.Done;
+        int error=Marshal.GetLastWin32Error();
+        if(IsWindow(w)&&(error==1460||error==0)&&!Hung(w))return Delivery.Pending;
+        throw new Fault("delivery_failed","目标窗口没有接收输入（系统错误 "+error+"，消息 "+msg+"）。请重新观察后判断结果，不要直接重试。");
+    }
+    /// <summary>
+    /// Sent messages from one thread are processed in order, so a completed WM_NULL proves every earlier sent message
+    /// was dispatched. Modal loops pump sent messages, so a click that opened a dialog flushes quickly.
+    /// </summary>
+    internal static bool Flush(IntPtr w,int maxMilliseconds,Action tick=null){
+        var clock=System.Diagnostics.Stopwatch.StartNew();
+        while(clock.ElapsedMilliseconds<maxMilliseconds){
+            if(!IsWindow(w))return false;
+            UIntPtr result;
+            if(SendMessageTimeout(w,0,UIntPtr.Zero,IntPtr.Zero,2,150,out result)!=IntPtr.Zero)return true;
+            if(Hung(w))return false;
+            if(tick!=null)tick();
+        }
+        return false;
     }
     internal static bool QueueMouseCancel(IntPtr w,uint up,Point last){
         // A timed-out sent handler can still finish later; queue cleanup behind it, without another DOWN.

@@ -12,6 +12,8 @@ internal static class Program {
         Native.DpiAware();
         try{
             if(args.Length==2&&args[0]=="--capture-window"){Console.WriteLine(Json.Write(new{ok=true,result=WindowCapture.CaptureInProcess(Json.Read(args[1]))}));return 0;}
+            if(args.Length==1&&args[0]=="--capture-daemon")return WindowCapture.RunDaemon();
+            if(args.Length==1&&args[0]=="--pipe-name"){Console.WriteLine(Transport.DefaultName);return 0;}
             if(args.Length==1&&args[0]=="--capture-stall-self-test"){Thread.Sleep(Timeout.Infinite);return 0;}
             if(args.Length>0&&args[0]=="--state-self-test")return SelfTest.StateOnly();
             if(args.Length==1&&args[0]=="--routing-self-test")return SelfTest.Routing();

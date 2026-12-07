@@ -42,7 +42,7 @@ internal sealed class ActivationGuard : IDisposable {
     private MemoryMappedFile mapping;
     private MemoryMappedViewAccessor view;
     private bool armed;
-    private int pointerSequence;
+    private int pointerSequence, syncSequence;
     private ulong nonce;
 
     internal static bool TryReadSystemPointer(out Native.Point point) {
@@ -73,15 +73,15 @@ internal sealed class ActivationGuard : IDisposable {
         }
     }
 
-    private long Send(string name) {
+    private long Send(string name, IntPtr lparam=default(IntPtr), uint timeout=500) {
         UIntPtr result;
-        uint message = RegisterWindowMessage("AgentMouse.Guard.v4." + name);
-        if(Native.SendMessageTimeout(window, message, new UIntPtr(nonce), IntPtr.Zero, 2, 500, out result) == IntPtr.Zero)
+        uint message = RegisterWindowMessage("AgentMouse.Guard.v5." + name);
+        if(Native.SendMessageTimeout(window, message, new UIntPtr(nonce), lparam, 2, timeout, out result) == IntPtr.Zero)
             throw new Fault("guard_timeout", "Activation guard did not respond; no automatic input retry.");
         return (long)result.ToUInt64();
     }
 
-    internal ActivationGuard(IntPtr window, bool processScope=false) {
+    internal ActivationGuard(IntPtr window, bool processScope=false, uint handshakeTimeout=500) {
         this.window = window;
         try {
             if(!Available)
@@ -98,20 +98,26 @@ internal sealed class ActivationGuard : IDisposable {
                 started = process.StartTime.ToUniversalTime().ToFileTimeUtc();
 
             var token=new byte[8];using(var random=System.Security.Cryptography.RandomNumberGenerator.Create())random.GetBytes(token);nonce=BitConverter.ToUInt64(token,0);
-            mapping = MemoryMappedFile.CreateNew("Local\\AgentMouse.Guard.v4." + pid + "." + thread + "." + nonce.ToString("x16"), 80);
+            mapping = MemoryMappedFile.CreateNew("Local\\AgentMouse.Guard.v5." + pid + "." + thread + "." + nonce.ToString("x16"), 96);
             view = mapping.CreateViewAccessor();
-            // CONTROL v4 offsets are shared with native/activation-guard.c.
+            // CONTROL v5 offsets are shared with native/activation-guard.c.
             view.Write(0, 0x414d4731u);
-            view.Write(4, 4u);
+            view.Write(4, 5u);
             view.Write(8, pid);
             view.Write(12, thread);
             view.Write(16, (ulong)window.ToInt64());
             view.Write(24, started);
-            view.Write(32, GetTickCount64() + 6500);
+            ExpiresAt = GetTickCount64() + 6500;
+            view.Write(32, ExpiresAt);
             view.Write(40, input.Time);
             view.Write(44, 1);
             view.Write(48, processScope ? 1u : 0u);
             view.Write(72,nonce);
+            view.Write(80,0);
+            view.Write(84,0);
+            view.Write(88,1);
+            view.Write(92,0);
+            Thread = thread; Window = window;
 
             module = LoadLibrary(LibraryPath);
             if(module == IntPtr.Zero)
@@ -124,9 +130,9 @@ internal sealed class ActivationGuard : IDisposable {
             if(hook == IntPtr.Zero)
                 throw new Fault("guard_unavailable", "Cannot attach the target UI thread.");
             armed = true;
-            Send("Begin");
-            if(Send("Ready") != 1)
-                throw new Fault("guard_unavailable", "Target did not acknowledge activation protection (native code " + GetProp(window, "AgentMouse.Guard.Error.v4").ToInt64() + "); no input sent.");
+            Send("Begin", IntPtr.Zero, handshakeTimeout);
+            if(Send("Ready", IntPtr.Zero, handshakeTimeout) != 1)
+                throw new Fault("guard_unavailable", "Target did not acknowledge activation protection (native code " + GetProp(window, "AgentMouse.Guard.Error.v5").ToInt64() + "); no input sent.");
         } catch {
             Dispose();
             throw;
@@ -144,12 +150,70 @@ internal sealed class ActivationGuard : IDisposable {
     }
 
     internal void UpdatePointer(Native.Point point, uint buttons) {
+        if(view == null) return;
         view.Write(52, ++pointerSequence);
         view.Write(56, point.X);
         view.Write(60, point.Y);
         view.Write(64, buttons);
         view.Write(68, 1);
         view.Write(52, ++pointerSequence);
+    }
+
+    internal uint Thread { get; private set; }
+    internal IntPtr Window { get; private set; }
+    internal ulong ExpiresAt { get; private set; }
+
+    /// <summary>Extends the bounded protection window; called before and during every gesture.</summary>
+    internal void Renew(int milliseconds = 6500) {
+        if(view == null) return;
+        ExpiresAt = GetTickCount64() + (ulong)Math.Min(6800, Math.Max(500, milliseconds));
+        view.Write(32, ExpiresAt);
+    }
+
+    /// <summary>Virtual Shift/Ctrl/Alt/Win state seen only by the protected thread (1/2/4/8).</summary>
+    internal void SetModifiers(int mask) { if(view != null) view.Write(80, mask & 15); }
+    internal void SetKeys(bool enabled) { if(view != null) view.Write(84, enabled ? 1 : 0); }
+    internal void DisablePointer() { if(view != null) view.Write(68, 0); }
+    internal void SetProtecting(bool protecting) {
+        if(view == null) return;
+        if(protecting) {
+            var input = new LastInput { Size=8 };
+            if(GetLastInputInfo(ref input)) view.Write(40, input.Time);
+            Renew();
+        } else {
+            view.Write(68, 0);
+            view.Write(80, 0);
+            view.Write(84, 0);
+        }
+        view.Write(88, protecting ? 1 : 0);
+    }
+
+    internal void SetVirtualFocus(IntPtr focusWindow) {
+        if(!armed) return;
+        try { Send("SetVirtualFocus", focusWindow, 200); } catch(Fault) { }
+    }
+
+    /// <summary>Posts a FIFO sync marker into the target thread's queue and waits until every earlier PostMessage has been processed.</summary>
+    internal bool WaitQueueDrain(int maxMilliseconds = 1500) {
+        if(!armed || !Native.IsWindow(window)) return false;
+        int seq = ++syncSequence;
+        uint msg = RegisterWindowMessage("AgentMouse.Guard.v5.Sync");
+        if(!Native.PostMessage(window, msg, new UIntPtr(nonce), new IntPtr(seq))) return false;
+        var clock = Stopwatch.StartNew();
+        while(clock.ElapsedMilliseconds < maxMilliseconds) {
+            if(!Native.IsWindow(window)) return false;
+            try { if(Send("SyncSeq", IntPtr.Zero, 150) >= seq) return true; } catch(Fault) { }
+            System.Threading.Thread.Sleep(4);
+        }
+        return false;
+    }
+
+    /// <summary>True while the target thread still acknowledges this exact protection transaction.</summary>
+    internal bool Alive {
+        get {
+            if(!armed || view == null || GetTickCount64() + 400 >= ExpiresAt || !Native.IsWindow(window)) return false;
+            try { return Send("Ready") == 1; } catch(Fault) { return false; }
+        }
     }
 
     internal static Dictionary<uint,uint> ReadProcessParents() {
@@ -188,25 +252,26 @@ internal sealed class ActivationGuard : IDisposable {
             uint owner;
             uint thread = Native.GetWindowThreadProcessId(candidate, out owner);
             Native.Rect bounds;
-            if(family.Contains(owner) && thread != mainThread && !windows.ContainsKey(thread) &&
-                Native.GetWindowRect(candidate, out bounds) && bounds.Width >= 20 && bounds.Height >= 20)
+            // Include child-process UI threads (e.g. WeChatAppEx) so newly spawned popups are caught by early_create.
+            bool hasSurface = Native.IsWindowVisible(candidate) || (Native.GetWindowRect(candidate, out bounds) && bounds.Width >= 20 && bounds.Height >= 20);
+            if(hasSurface && family.Contains(owner) && thread != mainThread && !windows.ContainsKey(thread))
                 windows.Add(thread, candidate);
             return true;
         }, IntPtr.Zero);
-        if(windows.Count > 32)
-            throw new Fault("guard_unavailable", "Application has too many UI threads for a bounded protection transaction.");
         var result = new List<ActivationGuard>();
-        try {
-            foreach(var candidate in windows.Values) result.Add(new ActivationGuard(candidate, true));
-            return result;
-        } catch {
-            foreach(var guard in result) guard.Dispose();
-            throw;
+        int limit = 0;
+        foreach(var candidate in windows.Values) {
+            if(++limit > 32) break;
+            // Use a short 150ms handshake for companion threads so unresponsive helper threads never stall the action.
+            try { var guard = new ActivationGuard(candidate, true, 150); guard.Renew(); result.Add(guard); }
+            catch(Fault) { CompanionFailures++; }
         }
+        return result;
     }
+    internal static int CompanionFailures;
 
     public void Dispose() {
-        if(view != null) view.Write(44, 0);
+        if(view != null) { view.Write(88, 0); view.Write(44, 0); }
         if(armed) {
             try { Send("End"); } catch(Fault) { }
             armed = false;

@@ -41,6 +41,11 @@ class FusionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.calls[-1], ("click", {"windowId": "123", "observationId": "fixture-token", "x": 40, "y": 50}))
         with self.assertRaisesRegex(ValueError, "stale_observation"):
             await self.session.action("click", "123", "fixture-token", label=0)
+        await self.session.snapshot("123", True)
+        await self.session.action("click", "123", "fixture-token", label=0, keepObservation=True)
+        await self.session.action("click", "123", "fixture-token", label=0)
+        with self.assertRaisesRegex(ValueError, "stale_observation"):
+            await self.session.action("click", "123", "fixture-token", label=0)
 
     async def test_old_frame_and_expiry(self):
         self.client.allowed = False
@@ -49,7 +54,7 @@ class FusionTests(unittest.IsolatedAsyncioTestCase):
             await self.session.action("click", "123", "fixture-token", loc=[30, 40])
         self.client.allowed = True
         await self.session.snapshot("123")
-        self.clock += 16
+        self.clock += 61
         with self.assertRaisesRegex(ValueError, "stale_observation"):
             await self.session.action("click", "123", "fixture-token", loc=[30, 40])
         self.assertEqual(len(self.client.calls), 2)
