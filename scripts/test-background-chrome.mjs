@@ -132,6 +132,11 @@ if (process.argv[2] === '--serve') {
       const file = join(output, name + '.png'); await mkdir(output, { recursive: true }); await writeFile(file, Buffer.from(result.content.find(item => item.type === 'image').data, 'base64'));
       return { value, file };
     }
+    if (headless && extensionTest) {
+      // Chrome can resize its viewport asynchronously when the debugger attaches.
+      await observe('debugger-attach');
+      await delay(500);
+    }
     const first = await observe('before');
     if (!headless) {
       const probe = native(['--probe-background-capture', 'chrome', output, 'APCOMPAT-' + marker]);

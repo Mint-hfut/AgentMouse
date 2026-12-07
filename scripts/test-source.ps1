@@ -3,7 +3,7 @@ $projectDir = Split-Path -Parent $PSScriptRoot
 $testRoot = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) ('agentmouse-source-' + [guid]::NewGuid().ToString('N'))))
 try {
     New-Item -ItemType Directory -Path $testRoot | Out-Null
-    $files = @('fusion','fusion-entry.mjs','fusion-worker.mjs','vendor','THIRD_PARTY_NOTICES.md','LICENSE','package.json','package-lock.json','plugin.json','mcp.json','.mcp.json','.claude-plugin','.codex-plugin','.zcode-plugin','install.mjs','install.cmd','mcp-server.mjs','agentmouse.mjs','browser-pointer.mjs','browser-router.mjs','bridge-client.mjs','bridge-server.mjs','browser-extension','DesktopInventory.cs','Native.cs','WindowCapture.cs','Core.cs','Transport.cs','Ui.cs','Program.cs','SelfTest.cs','scripts','skills','commands','assets','adapters')
+    $files = @('fusion','fusion-entry.mjs','fusion-worker.mjs','vendor','THIRD_PARTY_NOTICES.md','LICENSE','package.json','package-lock.json','plugin.json','mcp.json','.mcp.json','.claude-plugin','.codex-plugin','.zcode-plugin','install.mjs','install.cmd','mcp-server.mjs','agentmouse.mjs','browser-pointer.mjs','browser-router.mjs','bridge-client.mjs','bridge-server.mjs','browser-extension','DesktopInventory.cs','Native.cs','Ocr.cs','WindowCapture.cs','Core.cs','Transport.cs','Ui.cs','Program.cs','SelfTest.cs','scripts','skills','commands','assets','adapters')
     foreach ($file in $files) { if ($file -ne 'vendor') { Copy-Item -LiteralPath (Join-Path $projectDir $file) -Destination $testRoot -Recurse } }
     $vendorTarget = Join-Path $testRoot 'vendor\windows-mcp'
     Copy-Item -LiteralPath (Join-Path $projectDir 'ActivationGuard.cs') -Destination $testRoot
