@@ -6,6 +6,12 @@ static SHORT (WINAPI *system_key_state)(int);
 static SHORT (WINAPI *system_async_key_state)(int);
 static BOOL (WINAPI *system_keyboard_state)(PBYTE);
 static HWND (WINAPI *system_window_point)(POINT);
+static HWND (WINAPI *system_window_physical_point)(POINT);
+static BOOL (WINAPI *system_enum_windows)(WNDENUMPROC,LPARAM);
+static HWND (WINAPI *system_set_capture)(HWND);
+static HWND (WINAPI *system_get_capture)(void);
+static BOOL (WINAPI *system_release_capture)(void);
+static BOOL window_point_api_shared;
 static BOOL (WINAPI *system_set_cursor)(int,int);
 static BOOL (WINAPI *system_set_physical_cursor)(int,int);
 static BOOL (WINAPI *system_clip_cursor)(const RECT*);
@@ -144,24 +150,78 @@ static BOOL CALLBACK pointer_window(HWND window,LPARAM parameter){
     if(PtInRect(&bounds,hit->point)){hit->found=window;return FALSE;}
     return TRUE;
 }
-static HWND WINAPI virtual_window_point(POINT point){
+static HWND virtual_hit_window(POINT point,BOOL physical){
     POINT position;DWORD buttons;
     if(pointer_state(&position,&buttons)){
-        PhysicalToLogicalPointForPerMonitorDPI(target,&position);
-        if(point.x==position.x&&point.y==position.y){
-            HIT_CONTEXT hit={point,NULL};EnumWindows(pointer_window,(LPARAM)&hit);
-            if(hit.found){
-                HWND window=hit.found;
-                for(int depth=0;depth<16;depth++){
-                    POINT local=point;ScreenToClient(window,&local);
-                    HWND child=ChildWindowFromPointEx(window,local,CWP_SKIPINVISIBLE|CWP_SKIPDISABLED|CWP_SKIPTRANSPARENT);
-                    if(!child||child==window)break;window=child;
-                }
-                return window;
+        POINT logical=point;
+        if(physical)PhysicalToLogicalPointForPerMonitorDPI(target,&logical);
+        HIT_CONTEXT hit={logical,NULL};
+        if(system_enum_windows)system_enum_windows(pointer_window,(LPARAM)&hit);
+        else EnumWindows(pointer_window,(LPARAM)&hit);
+        if(!hit.found&&physical){hit.point=point;if(system_enum_windows)system_enum_windows(pointer_window,(LPARAM)&hit);}
+        if(hit.found){
+            HWND window=hit.found;
+            for(int depth=0;depth<16;depth++){
+                POINT local=hit.point;ScreenToClient(window,&local);
+                HWND child=ChildWindowFromPointEx(window,local,CWP_SKIPINVISIBLE|CWP_SKIPDISABLED|CWP_SKIPTRANSPARENT);
+                if(!child||child==window)break;
+                WCHAR cls[64];
+                if(GetClassNameW(child,cls,64)&&(wcscmp(cls,L"Chrome_RenderWidgetHostHWND")==0||wcscmp(cls,L"Intermediate D3D Window")==0))break;
+                window=child;
             }
+            return window;
         }
     }
-    return system_window_point(point);
+    return physical&&system_window_physical_point?system_window_physical_point(point):system_window_point(point);
+}
+static HWND WINAPI virtual_window_point(POINT point){return virtual_hit_window(point,window_point_api_shared);}
+static HWND WINAPI virtual_window_physical_point(POINT point){return virtual_hit_window(point,TRUE);}
+
+typedef struct {WNDENUMPROC proc;LPARAM lparam;} ENUM_FILTER;
+static BOOL CALLBACK filter_own_process_windows(HWND window,LPARAM parameter){
+    ENUM_FILTER *f=(ENUM_FILTER*)parameter;
+    DWORD pid=0;GetWindowThreadProcessId(window,&pid);
+    if(pid!=GetCurrentProcessId())return TRUE;
+    return f->proc(window,f->lparam);
+}
+/* Hide foreign covering windows across ALL threads (including Chromium/WeChatAppEx's background
+   NativeWindowOcclusionTrackerWin worker thread!) while the background session is active so occluded
+   browser/Electron pages stay WindowOcclusionState::VISIBLE and render normally instead of blank white. */
+static BOOL WINAPI virtual_enum_windows(WNDENUMPROC proc,LPARAM lparam){
+    if(zorder_guard()&&proc){
+        ENUM_FILTER f={proc,lparam};
+        return system_enum_windows(filter_own_process_windows,(LPARAM)&f);
+    }
+    return system_enum_windows(proc,lparam);
+}
+static HWND WINAPI virtual_get_window(HWND w,UINT cmd){
+    if(zorder_guard()&&cmd==GW_HWNDPREV&&zorder_protected_window(w)){
+        HWND cur=system_get_window(w,GW_HWNDPREV);
+        while(cur){
+            DWORD pid=0;GetWindowThreadProcessId(cur,&pid);
+            if(pid==GetCurrentProcessId())return cur;
+            cur=system_get_window(cur,GW_HWNDPREV);
+        }
+        return NULL;
+    }
+    return system_get_window(w,cmd);
+}
+/* Emulate mouse capture on the protected background thread so drag/slider gestures work without OS foreground. */
+static HWND WINAPI virtual_set_capture(HWND w){
+    if(active()&&protected_window(w)){
+        HWND prev=virtual_capture;
+        virtual_capture=w;
+        return prev;
+    }
+    return system_set_capture(w);
+}
+static HWND WINAPI virtual_get_capture(void){
+    if(active()&&virtual_capture&&IsWindow(virtual_capture))return virtual_capture;
+    return system_get_capture();
+}
+static BOOL WINAPI virtual_release_capture(void){
+    if(active()&&virtual_capture){virtual_capture=NULL;return TRUE;}
+    return system_release_capture();
 }
 static BOOL set_virtual_position(int x,int y,BOOL physical){
     POINT position;DWORD buttons;
@@ -222,6 +282,15 @@ static BOOL install_pointer_hooks(void){
     POINTER_HOOK("GetAsyncKeyState",virtual_async_key_state,system_async_key_state);
     POINTER_HOOK("GetKeyboardState",virtual_keyboard_state,system_keyboard_state);
     POINTER_HOOK("WindowFromPoint",virtual_window_point,system_window_point);
+    FARPROC phys_win_pt=GetProcAddress(user,"WindowFromPhysicalPoint");
+    window_point_api_shared=!phys_win_pt||GetProcAddress(user,"WindowFromPoint")==phys_win_pt;
+    if(window_point_api_shared)system_window_physical_point=system_window_point;
+    else {POINTER_HOOK("WindowFromPhysicalPoint",virtual_window_physical_point,system_window_physical_point);}
+    POINTER_HOOK("EnumWindows",virtual_enum_windows,system_enum_windows);
+    POINTER_HOOK("GetWindow",virtual_get_window,system_get_window);
+    POINTER_HOOK("SetCapture",virtual_set_capture,system_set_capture);
+    POINTER_HOOK("GetCapture",virtual_get_capture,system_get_capture);
+    POINTER_HOOK("ReleaseCapture",virtual_release_capture,system_release_capture);
     POINTER_HOOK("SetCursorPos",virtual_set_cursor,system_set_cursor);
     set_cursor_api_shared=GetProcAddress(user,"SetCursorPos")==GetProcAddress(user,"SetPhysicalCursorPos");
     if(set_cursor_api_shared)system_set_physical_cursor=system_set_cursor;

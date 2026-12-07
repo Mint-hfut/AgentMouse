@@ -70,8 +70,9 @@ internal sealed class Observation {
     internal int Uses;
 }
 internal sealed class CaptureImage {
-    public string mimeType,data,captureMethod,contentHash;
+    public string mimeType,data,captureMethod,contentHash,cropHash;
     public int x,y,width,height,sourceWidth,sourceHeight;
+    public int diffPixels=-1,diffWidth,diffHeight;
     public double scaleX,scaleY;
     public long frameTimestamp100ns;
     public bool frameChanged;
@@ -86,11 +87,13 @@ internal sealed class ObservedWindow {
 internal sealed class InputTracker {
     private static readonly int[] PhysicalButtons={1,2,4,5,6};
     private long last;
+    private long lastSwitchInput;
     private int sequence;
     private readonly object pointerLock=new object();
     private bool hasPointer;
     private Native.Point previousPointer;
     internal long Last {get{return Interlocked.Read(ref last);}}
+    internal long LastSwitchInput {get{return Interlocked.Read(ref lastSwitchInput);}}
     internal int Sequence {get{return Interlocked.CompareExchange(ref sequence,0,0);}}
     internal static long Now {get{return Stopwatch.GetTimestamp();}}
     internal static double Milliseconds(long start){return (Now-start)*1000.0/Stopwatch.Frequency;}
@@ -111,8 +114,16 @@ internal sealed class InputTracker {
             if(h.device==IntPtr.Zero&&h.type!=1)return;
             if(h.type==0&&size>=header+24){
                 IntPtr m=IntPtr.Add(data,(int)header);
-                if(Marshal.ReadInt16(m,4)!=0||Marshal.ReadInt32(m,12)!=0||Marshal.ReadInt32(m,16)!=0)Mark();
-            } else if(h.type==1&&size>=header+16)Mark();
+                short btnFlags=Marshal.ReadInt16(m,4);
+                if(btnFlags!=0||Marshal.ReadInt32(m,12)!=0||Marshal.ReadInt32(m,16)!=0)Mark();
+                // Physical mouse button press (left/right/middle/x1/x2 down) can intentionally switch windows.
+                if((btnFlags&0x0155)!=0)Interlocked.Exchange(ref lastSwitchInput,Now);
+            } else if(h.type==1&&size>=header+16){
+                Mark();
+                ushort vkey=(ushort)Marshal.ReadInt16(IntPtr.Add(data,(int)header+6));
+                // Physical Alt, Win, or Tab press can intentionally switch foreground windows (Alt+Tab / Win+Tab).
+                if(vkey==0x12||vkey==0x5B||vkey==0x5C||vkey==0x09)Interlocked.Exchange(ref lastSwitchInput,Now);
+            }
         }finally{Marshal.FreeHGlobal(data);}
     }
     internal static bool AnyMouseButtonDown(){
@@ -207,36 +218,48 @@ internal static class Motion {
 internal sealed class GuardSession : IDisposable {
     internal IntPtr Target;internal uint Pid;internal ActivationGuard Main;
     internal List<ActivationGuard> Companions=new List<ActivationGuard>();
+    internal HashSet<uint> GuardedCompanionThreads=new HashSet<uint>();
     internal long LastUsed;
+    internal long LastCompanionScan;
     internal bool FocusActivated;
     internal IntPtr LastVirtualFocus;
     internal void BeginAction(){Main.SetProtecting(true);foreach(var c in Companions)c.SetProtecting(true);LastUsed=InputTracker.Now;}
     internal void EndAction(){if(Main!=null)Main.SetProtecting(false);foreach(var c in Companions)c.SetProtecting(false);LastUsed=InputTracker.Now;}
     internal void Renew(){Main.Renew();foreach(var c in Companions)c.Renew();LastUsed=InputTracker.Now;}
+    internal void RenewLease(){if(Main!=null)Main.Renew();foreach(var c in Companions)c.Renew();}
     internal void SetModifiers(int mask){Main.SetModifiers(mask);}
-    /// <summary>Synthesizes WM_ACTIVATE/WM_SETFOCUS directly to the background window while protection is active.
-    /// OS foreground and user keyboard focus stay untouched, while Qt/Win32 controls fire focusInEvent and accept Enter/shortcuts.</summary>
-    internal void EnsureVirtualFocus(IntPtr receiver){
+    /// <summary>Synthesizes virtual focus messages directly to the background window while protection is active.
+    /// For Qt windows, only sends WM_SETFOCUS (not WM_ACTIVATE) to avoid triggering QEvent::WindowActivate foreground raises.</summary>
+    internal void EnsureVirtualFocus(IntPtr receiver,bool sendActivate=false,bool force=false){
         if(Main==null||receiver==IntPtr.Zero)return;
         Main.SetVirtualFocus(receiver);
         if(Native.GetForegroundWindow()==Target)return;
         UIntPtr unused;
-        if(!FocusActivated){
+        if(sendActivate&&(!FocusActivated||force)){
             Native.SendMessageTimeout(Target,Native.ACTIVATE,new UIntPtr(1),IntPtr.Zero,2,200,out unused);
             FocusActivated=true;
         }
-        if(LastVirtualFocus!=receiver){
+        if(LastVirtualFocus!=receiver||force){
             Native.SendMessageTimeout(receiver,Native.SETFOCUS,UIntPtr.Zero,IntPtr.Zero,2,200,out unused);
             LastVirtualFocus=receiver;
         }
     }
-    public void Dispose(){foreach(var c in Companions)c.Dispose();Companions.Clear();if(Main!=null)Main.Dispose();Main=null;FocusActivated=false;LastVirtualFocus=IntPtr.Zero;}
+    internal void RefreshCompanions(){
+        if(Main==null||InputTracker.Milliseconds(LastCompanionScan)<800)return;
+        LastCompanionScan=InputTracker.Now;
+        try{
+            var added=ActivationGuard.ProtectRelatedWindows(Target,GuardedCompanionThreads);
+            foreach(var c in added){Companions.Add(c);GuardedCompanionThreads.Add(c.Thread);}
+        }catch(Fault){}
+    }
+    public void Dispose(){foreach(var c in Companions)c.Dispose();Companions.Clear();GuardedCompanionThreads.Clear();if(Main!=null)Main.Dispose();Main=null;FocusActivated=false;LastVirtualFocus=IntPtr.Zero;}
 }
 internal sealed class KeyStroke { internal uint Vk; internal int Modifiers; internal char Char; }
 internal sealed class Engine {
-    internal const string Version="0.8.0-beta.2";
-    internal const int GuardIdleMilliseconds=15000;
-    internal const int ObservationValidMs=60000;
+    internal const string Version="0.8.0-beta.4";
+    internal const int GuardIdleMilliseconds=20000;
+    internal const int ObservationValidMs=1800000;
+    internal const int MaxObservationUses=1000;
     internal static int FlushTimeoutMs=3000;
     internal static readonly string[] Buttons={"left","right","middle","x1","x2"};
     internal readonly InputTracker Human=new InputTracker();
@@ -249,6 +272,14 @@ internal sealed class Engine {
     private readonly Dictionary<IntPtr,Tuple<string,Native.Point>> actionPoints=new Dictionary<IntPtr,Tuple<string,Native.Point>>();
     private readonly Dictionary<IntPtr,Tuple<uint,string>> captureHashes=new Dictionary<IntPtr,Tuple<uint,string>>();
     private readonly Dictionary<IntPtr,IntPtr> keyboardReceivers=new Dictionary<IntPtr,IntPtr>();
+    private readonly Dictionary<IntPtr,Native.Point> lastClickPoints=new Dictionary<IntPtr,Native.Point>();
+    private readonly HashSet<IntPtr> wokenOcclusionWindows=new HashSet<IntPtr>();
+    private readonly object sentinelLock=new object();
+    private HashSet<uint> sentinelPids=new HashSet<uint>();
+    private HashSet<string> sentinelNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private IntPtr sentinelUserForeground;
+    private int sentinelRecoveries;
+    private int sentinelBusy;
     private readonly Random random=new Random();
     private Task<object> windowCapture;
     private GuardSession guards;
@@ -278,8 +309,75 @@ internal sealed class Engine {
     }
     internal void Pause(string reason){
         Armed=false;Interlocked.Increment(ref cancelGeneration);Message=reason;guardsStale=true;
+        wokenOcclusionWindows.Clear();
+        lock(sentinelLock){sentinelPids.Clear();sentinelNames.Clear();sentinelUserForeground=IntPtr.Zero;}
         ReapGuards();
         if(windowCapture!=null)try{WindowCapture.Reset();}catch(Fault error){Message=reason+" "+error.Message;}
+    }
+    internal void RegisterBackgroundTarget(uint pid,IntPtr userForeground){
+        if(FixtureWindow!=IntPtr.Zero||pid==0)return;
+        var fam=ProcessFamily(pid);
+        var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(uint p in fam){
+            try{using(var proc=Process.GetProcessById((int)p))if(!string.IsNullOrEmpty(proc.ProcessName))names.Add(proc.ProcessName);}catch(Exception){}
+        }
+        if(names.Contains("Weixin")||names.Contains("WeChat")){names.Add("Weixin");names.Add("WeChat");names.Add("WeChatAppEx");}
+        lock(sentinelLock){
+            sentinelPids=fam;
+            sentinelNames=names;
+            if(userForeground!=IntPtr.Zero&&Native.IsWindow(userForeground)){
+                uint fgPid;Native.GetWindowThreadProcessId(userForeground,out fgPid);
+                if(!fam.Contains(fgPid))sentinelUserForeground=userForeground;
+            }
+        }
+    }
+    /// <summary>Event-driven WinEvent fallback: if a sub-window/popup of an actively automated background app
+    /// unexpectedly steals foreground or rises above the user's window while the user did NOT click or press Alt/Win,
+    /// immediately push it to HWND_BOTTOM and yield foreground back to the user's window.</summary>
+    internal void HandleSentinelEvent(uint eventType,IntPtr hwnd){
+        if(!Armed||Stopped||FixtureWindow!=IntPtr.Zero||hwnd==IntPtr.Zero||hwnd==Owner)return;
+        if(IdleSeconds>25.0)return;
+        if(!Native.IsWindow(hwnd)||Native.GetAncestor(hwnd,2)!=hwnd)return;
+        uint pid;Native.GetWindowThreadProcessId(hwnd,out pid);
+        if(pid==0)return;
+        IntPtr userFg;bool watched;
+        lock(sentinelLock){
+            watched=sentinelPids.Contains(pid);
+            if(!watched&&sentinelNames.Count>0){
+                try{using(var proc=Process.GetProcessById((int)pid))if(sentinelNames.Contains(proc.ProcessName)){sentinelPids.Add(pid);watched=true;}}catch(Exception){}
+            }
+            if(!watched){
+                // Track the user's real foreground window whenever they switch among non-target apps.
+                if(eventType==0x0003u&&Native.IsWindowVisible(hwnd))sentinelUserForeground=hwnd;
+                return;
+            }
+            userFg=sentinelUserForeground;
+        }
+        // Never interfere if the user physically clicked a mouse button or pressed Alt/Win/Tab within the last 450ms!
+        long sw=Human.LastSwitchInput;
+        if((sw!=0&&InputTracker.Milliseconds(sw)<450.0)||InputTracker.AnyMouseButtonDown()){
+            // If the user deliberately brought the watched app to foreground, yield ownership so its popups aren't tucked.
+            if(eventType==0x0003u&&Native.IsWindowVisible(hwnd)){
+                lock(sentinelLock){sentinelPids.Clear();sentinelNames.Clear();sentinelUserForeground=hwnd;}
+            }
+            return;
+        }
+        if(userFg==IntPtr.Zero||!Native.IsWindow(userFg)||userFg==hwnd)return;
+        bool stoleFg=Native.GetForegroundWindow()==hwnd;
+        bool roseAbove=eventType==0x8002u&&Native.IsWindowVisible(hwnd)&&Above(hwnd,userFg);
+        if(!stoleFg&&!roseAbove)return;
+        // Synchronously tuck to HWND_BOTTOM (<0.1ms, never blocks MainForm's UI pump).
+        if((Native.GetWindowLongPtr(hwnd,-20).ToInt64()&0x8L)!=0)Native.SetWindowPos(hwnd,new IntPtr(-2),0,0,0,0,0x0013);
+        Native.SetWindowPos(hwnd,new IntPtr(1),0,0,0,0,0x0013);
+        Interlocked.Increment(ref sentinelRecoveries);
+        if(stoleFg&&Interlocked.CompareExchange(ref sentinelBusy,1,0)==0){
+            IntPtr rogue=hwnd,restore=userFg;
+            ThreadPool.QueueUserWorkItem(delegate{
+                try{RecoverForeground(rogue,restore,null);}
+                catch(Exception){}
+                finally{Interlocked.Exchange(ref sentinelBusy,0);}
+            });
+        }
     }
     internal void Shutdown(){
         Stopped=true;Pause("程序正在退出。");
@@ -289,7 +387,13 @@ internal sealed class Engine {
     }
     private void ReapGuards(){
         if(!Monitor.TryEnter(operation))return;
-        try{var g=guards;if(g!=null&&(guardsStale||InputTracker.Milliseconds(g.LastUsed)>GuardIdleMilliseconds)){guards=null;g.Dispose();}}
+        try{
+            var g=guards;
+            if(g!=null){
+                if(guardsStale||InputTracker.Milliseconds(g.LastUsed)>GuardIdleMilliseconds){guards=null;g.Dispose();}
+                else g.RenewLease();
+            }
+        }
         catch(Exception){}
         finally{Monitor.Exit(operation);}
     }
@@ -320,16 +424,51 @@ internal sealed class Engine {
     private GuardSession AcquireGuards(ObservedWindow target){
         uint pid;uint thread=Native.GetWindowThreadProcessId(target.Handle,out pid);
         var g=guards;
-        // Reuse the active guard for any window on the same (PID, UI thread) — e.g. WeChat search dropdown Qt51514QWindowToolSaveBits
-        // shares the main window's thread and is already protected by processScope=true without tearing down or subclassing the popup!
-        if(g!=null&&(guardsStale||g.Pid!=target.Pid||g.Main.Thread!=thread||InputTracker.Milliseconds(g.LastUsed)>GuardIdleMilliseconds||!g.Main.Alive)){guards=null;g.Dispose();g=null;}
+        if(g!=null&&(guardsStale||InputTracker.Milliseconds(g.LastUsed)>GuardIdleMilliseconds||!g.Main.Alive)){
+            guards=null;g.Dispose();g=null;
+        }
         guardsStale=false;
+        // Seamless zero-gap promotion when switching between parent/child processes (e.g. Weixin <-> WeChatAppEx):
+        // if the new target's thread is ALREADY guarded as a companion on the exact anchor HWND, swap Main <-> Companion
+        // with ZERO teardown and ZERO unguarded millisecond gap!
+        if(g!=null&&(g.Pid!=target.Pid||g.Main.Thread!=thread)){
+            IntPtr anchor=GuardAnchor(target.Handle,target.Pid,thread);
+            int idx=g.Companions.FindIndex(c=>c.Thread==thread&&c.Window==anchor&&c.Alive);
+            if(idx>=0){
+                var promoted=g.Companions[idx];
+                var demoted=g.Main;
+                g.Companions[idx]=demoted;
+                g.GuardedCompanionThreads.Remove(promoted.Thread);
+                g.GuardedCompanionThreads.Add(demoted.Thread);
+                g.Main=promoted;g.Target=anchor;g.Pid=target.Pid;g.FocusActivated=false;g.LastVirtualFocus=IntPtr.Zero;
+            }else{
+                // Overlapping handoff: attach the NEW guard FIRST (incrementing global_guard_active refcount)
+                // BEFORE disposing the old guard so there is ZERO unguarded gap where a newly loaded page can flash!
+                var old=g;guards=null;g=null;
+                try{
+                    var main=new ActivationGuard(anchor,true);
+                    g=new GuardSession{Target=anchor,Pid=target.Pid,Main=main,LastCompanionScan=InputTracker.Now};
+                    try{
+                        g.Companions=ActivationGuard.ProtectRelatedWindows(anchor,g.GuardedCompanionThreads);
+                        foreach(var c in g.Companions)g.GuardedCompanionThreads.Add(c.Thread);
+                    }catch(Fault){}
+                    guards=g;
+                }finally{
+                    old.Dispose();
+                }
+            }
+        }
         if(g==null){
             IntPtr anchor=GuardAnchor(target.Handle,target.Pid,thread);
             var main=new ActivationGuard(anchor,true);
-            g=new GuardSession{Target=anchor,Pid=target.Pid,Main=main};
-            try{g.Companions=ActivationGuard.ProtectRelatedWindows(anchor);}catch(Fault){}
+            g=new GuardSession{Target=anchor,Pid=target.Pid,Main=main,LastCompanionScan=InputTracker.Now};
+            try{
+                g.Companions=ActivationGuard.ProtectRelatedWindows(anchor,g.GuardedCompanionThreads);
+                foreach(var c in g.Companions)g.GuardedCompanionThreads.Add(c.Thread);
+            }catch(Fault){}
             guards=g;
+        }else{
+            g.RefreshCompanions();
         }
         g.BeginAction();return g;
     }
@@ -353,7 +492,21 @@ internal sealed class Engine {
         },IntPtr.Zero);return items;
     }
     private static HashSet<uint> ProcessFamily(uint pid){
-        var family=new HashSet<uint>{pid};var parents=ActivationGuard.ReadProcessParents();if(parents==null)return family;
+        var parents=ActivationGuard.ReadProcessParents();
+        uint rootPid=pid;string rootName=null;
+        try{using(var p=Process.GetProcessById((int)pid))rootName=p.ProcessName;}catch(Exception){}
+        if(parents!=null){
+            for(int hop=0;hop<4;hop++){
+                uint ppid;if(!parents.TryGetValue(rootPid,out ppid)||ppid==0||ppid==rootPid)break;
+                string pname=null;try{using(var p=Process.GetProcessById((int)ppid))pname=p.ProcessName;}catch(Exception){}
+                if(string.IsNullOrEmpty(pname))break;
+                bool same=(!string.IsNullOrEmpty(rootName)&&pname.Equals(rootName,StringComparison.OrdinalIgnoreCase))
+                    ||(DesktopInventory.Quarantined(rootName??"")&&DesktopInventory.Quarantined(pname));
+                if(!same)break;
+                rootPid=ppid;rootName=pname;
+            }
+        }
+        var family=new HashSet<uint>{rootPid,pid};if(parents==null)return family;
         bool changed;do{changed=false;foreach(var entry in parents)if(entry.Key!=entry.Value&&family.Contains(entry.Value)&&family.Add(entry.Key))changed=true;}while(changed);
         return family;
     }
@@ -362,7 +515,7 @@ internal sealed class Engine {
         IntPtr foreground=Native.GetForegroundWindow();uint foregroundPid;Native.GetWindowThreadProcessId(foreground,out foregroundPid);
         string foregroundProcess=null;try{if(foregroundPid!=0)using(var p=Process.GetProcessById((int)foregroundPid))foregroundProcess=p.ProcessName;}catch(Exception){}
         return new{controllerVersion=Version,activationGuard=ActivationGuard.Available,captureSettleMilliseconds=WindowCapture.SettleMilliseconds,backgroundWindowCapture=true,isolatedWindowCapture=true,windowIdentityGuard=true,targetQuarantine=true,postActionFrameGuard=true,windowMessageGestures=true,
-            backgroundKeyboard=true,nativeHover=true,buttons=Buttons,maxClickCount=3,humanizedGestures=true,horizontalWheel=true,modifierClicks=true,reusableObservations=true,localOcr=Ocr.Available,
+            backgroundKeyboard=true,nativeHover=true,buttons=Buttons,maxClickCount=3,humanizedGestures=true,horizontalWheel=true,modifierClicks=true,reusableObservations=true,localOcr=Ocr.Available,backgroundSentinel=true,sentinelRecoveries=Interlocked.CompareExchange(ref sentinelRecoveries,0,0),
             foregroundWindowId=foreground.ToInt64().ToString(),foregroundProcessId=foregroundPid,foregroundProcess=foregroundProcess,windowZOrder=CaptureWindows().ConvertAll<string>(w=>w.Handle.ToInt64().ToString()),humanInputSequence=Human.Sequence,backgroundButtonHeld=MessageButtonHeld,armed=Armed,mode=Mode,scope="desktop",pointer=new{x=X,y=Y,visible=false},
         systemPointer=new{x=real.X,y=real.Y,available=available},overlayBounds=(object)null,message=Message,pauseShortcut=PauseShortcut,
         limitations=new[]{"后台窗口消息的兼容性取决于目标程序；键盘以窗口消息投递，不经过系统输入法和真实键盘焦点。","跨窗口系统拖放未实现；Chromium 内嵌页面的键盘请改用浏览器通道。","当前同一时刻仅支持一个 Agent 控制会话。","没有 SendInput 或真实鼠标瞬移兜底。"}};}
@@ -408,13 +561,13 @@ internal sealed class Engine {
         object value;if(!a.TryGetValue("region",out value)||value==null)return null;
         var map=value as Dictionary<string,object>;
         if(map==null)throw new Fault("invalid_argument","region 必须是 {x, y, width, height} 对象。");
-        int x=Json.Number(map,"x",0,50000),y=Json.Number(map,"y",0,50000),w=Json.Number(map,"width",16,50000),h=Json.Number(map,"height",16,50000);
+        int x=Json.Number(map,"x",-50000,50000),y=Json.Number(map,"y",-50000,50000),w=Json.Number(map,"width",16,50000),h=Json.Number(map,"height",16,50000);
         return new Native.Rect{Left=x,Top=y,Right=x+w,Bottom=y+h};
     }
     private object Observe(Dictionary<string,object> a){
-        return Observe(Json.Flag(a,"screenshot",true),Json.Text(a,"windowId",""),Json.Text(a,"capture","desktop"),Json.Number(a,"maxDimension",200,4096,1280),Json.Text(a,"format","png"),ReadRegion(a),Json.Flag(a,"ocr",false),Json.Text(a,"query",""));
+        return Observe(Json.Flag(a,"screenshot",true),Json.Text(a,"windowId",""),Json.Text(a,"capture","desktop"),Json.Number(a,"maxDimension",200,4096,1280),Json.Text(a,"format","png"),ReadRegion(a),Json.Text(a,"regionSpace","window"),Json.Flag(a,"ocr",false),Json.Text(a,"query",""));
     }
-    private object Observe(bool screenshot,string windowId,string capture="desktop",int maxDimension=1280,string format="png",Native.Rect? regionCrop=null,bool runOcr=false,string ocrQuery=""){
+    private object Observe(bool screenshot,string windowId,string capture="desktop",int maxDimension=1280,string format="png",Native.Rect? regionCrop=null,string regionSpace="window",bool runOcr=false,string ocrQuery=""){
         lock(sync){observation=null;}
         if(capture!="desktop"&&capture!="window")throw new Fault("invalid_argument","capture 必须为 desktop 或 window。");
         if(windowId!=""&&capture=="desktop")throw new Fault("invalid_argument","提供 windowId 时必须使用 capture=window，不能把前台屏幕裁剪误认为后台画面。");
@@ -436,14 +589,30 @@ internal sealed class Engine {
         }
         if(region.Width<=0||region.Height<=0)throw new Fault("offscreen","截图区域不在显示器内。");
         if(target!=null)ValidateTarget(target);
-        // Keep the cached session alive (unprotected) so consecutive actions/hovers/popups on the same process don't pay hook attach latency.
-        var g=guards;if(target!=null&&g!=null&&g.Pid==target.Pid&&!guardsStale)g.Renew();
         IntPtr captureForeground=Native.GetForegroundWindow();bool coveredBefore=target!=null&&Above(captureForeground,target.Handle);
+        if(target!=null&&coveredBefore)RegisterBackgroundTarget(target.Pid,captureForeground);
+        // For occluded Chromium/Electron/WeChatAppEx windows, attach the guard and wake NativeWindowOcclusionTrackerWin
+        // BEFORE capturing so paused background tabs render their real web content instead of blank white!
+        if(target!=null&&FixtureWindow==IntPtr.Zero&&coveredBefore&&ActivationGuard.Available&&Native.Class(target.Handle).StartsWith("Chrome_",StringComparison.Ordinal)){
+            try{
+                bool firstWake=!wokenOcclusionWindows.Contains(target.Handle);
+                var og=AcquireGuards(target);
+                try{og.Main.WakeOcclusion();}finally{og.EndAction();}
+                if(firstWake){
+                    if(wokenOcclusionWindows.Count>=64)wokenOcclusionWindows.Clear();
+                    wokenOcclusionWindows.Add(target.Handle);
+                    Thread.Sleep(450);
+                }
+            }catch(Fault){}
+        }else{
+            // Keep the cached session alive (unprotected) so consecutive actions/hovers/popups on the same process don't pay hook attach latency.
+            var g=guards;if(target!=null&&g!=null&&g.Pid==target.Pid&&!guardsStale)g.Renew();
+        }
         int captureInputSequence=Human.Sequence;
         object picture=null;
         if((screenshot||runOcr)&&target!=null){
             if(windowCapture!=null&&!windowCapture.IsCompleted)throw new Fault("capture_busy","上次后台画面采集尚未结束，请稍后再观察。");
-            windowCapture=Task.Run(()=>WindowCapture.Capture(target.Handle,target.Bounds,screenshot,runOcr,ocrQuery,maxDimension,format,regionCrop));
+            windowCapture=Task.Run(()=>WindowCapture.Capture(target.Handle,target.Bounds,screenshot,runOcr,ocrQuery,maxDimension,format,regionCrop,regionSpace));
             try{if(!windowCapture.Wait(6000)){WindowCapture.Reset();throw new Fault("capture_timeout","后台画面采集超时，已停止截图进程；没有激活目标窗口。");}picture=windowCapture.Result;}
             catch(AggregateException error){throw error.GetBaseException();}
         }else if(screenshot){
@@ -483,8 +652,9 @@ internal sealed class Engine {
         }
         bool fresh=FreshAfterAction(o);
         lock(sync){observation=o;}
-        return new{scope=target==null?"desktop":"window",capture=capture,observationId=o.Token,validForMs=ObservationValidMs,maxUses=20,window=window,inputAllowed=true,frameChangedSinceLastAction=fresh,userInputDuringCapture=userInputDuringCapture,foregroundWindowId=Native.GetForegroundWindow().ToInt64().ToString(),bounds=new{x=desktop.Left,y=desktop.Top,width=desktop.Width,height=desktop.Height},screenshot=screenshot?picture:null,ocr=captured!=null?captured.ocr:null,
-            note=target==null?"桌面落点路由。windowId 仅裁剪屏幕截图。":"后台句柄观察，不切前台。x/y 为屏幕物理像素，可传 keepObservation=true 连续复用。"};
+        return new{scope=target==null?"desktop":"window",capture=capture,observationId=o.Token,validForMs=ObservationValidMs,maxUses=MaxObservationUses,window=window,inputAllowed=true,frameChangedSinceLastAction=fresh,userInputDuringCapture=userInputDuringCapture,foregroundWindowId=Native.GetForegroundWindow().ToInt64().ToString(),bounds=new{x=desktop.Left,y=desktop.Top,width=desktop.Width,height=desktop.Height},screenshot=screenshot?picture:null,ocr=captured!=null?captured.ocr:null,
+            coordinateFormula=target==null?null:"screenX = screenshot.x + round(imageX * screenshot.scaleX); screenY = screenshot.y + round(imageY * screenshot.scaleY)",
+            note=target==null?"桌面落点路由。windowId 仅裁剪屏幕截图。":"后台句柄观察，不切前台。x/y 为屏幕物理像素，可传 keepObservation=true 连续复用（最长 5 分钟 / 200 次）。"};
     }
     /// <summary>Local Windows OCR on a background window without returning a base64 image (saves ~95% vision tokens).</summary>
     private object ReadText(Dictionary<string,object> a){
@@ -492,10 +662,11 @@ internal sealed class Engine {
         if(string.IsNullOrEmpty(windowId))throw new Fault("invalid_argument","read_text 需要 windowId。");
         string query=Json.Text(a,"query","");
         var crop=ReadRegion(a);
-        var raw=Observe(false,windowId,"window",1280,"png",crop,true,query);
+        string space=Json.Text(a,"regionSpace","window");
+        var raw=Observe(false,windowId,"window",1280,"png",crop,space,true,query);
         var map=Json.Read(Json.Write(raw),32*1024*1024);
         var ocr=map["ocr"] as Dictionary<string,object>;
-        return new{windowId=windowId,observationId=map["observationId"],validForMs=ObservationValidMs,maxUses=20,inputAllowed=true,coordinateSpace="physical-screen-pixels",
+        return new{windowId=windowId,observationId=map["observationId"],validForMs=ObservationValidMs,maxUses=MaxObservationUses,inputAllowed=true,coordinateSpace="physical-screen-pixels",
             query=query,language=ocr!=null?ocr["language"]:"",
             matches=ocr!=null?ocr["matches"]:new object[0],
             lines=string.IsNullOrEmpty(query)&&ocr!=null?ocr["lines"]:new object[0]};
@@ -511,15 +682,16 @@ internal sealed class Engine {
         int maxScrolls=Json.Number(a,"maxScrolls",1,30,12);
         int delayMs=Json.Number(a,"delayMs",80,1500,220);
         var crop=ReadRegion(a);
+        string space=Json.Text(a,"regionSpace","window");
         int scrolls=0;string lastHash=null;int unchanged=0;
         while(true){
-            var raw=Observe(false,windowId,"window",1280,"png",crop,true,query);
+            var raw=Observe(false,windowId,"window",1280,"png",crop,space,true,query);
             var obs=observation;
             var map=Json.Read(Json.Write(raw),32*1024*1024);
             var ocr=map["ocr"] as Dictionary<string,object>;
             var matches=ocr!=null?ocr["matches"] as System.Collections.IList:null;
             if(matches!=null&&matches.Count>0){
-                return new{found=true,scrolls=scrolls,windowId=windowId,observationId=map["observationId"],validForMs=ObservationValidMs,maxUses=20,coordinateSpace="physical-screen-pixels",matches=matches};
+                return new{found=true,scrolls=scrolls,windowId=windowId,observationId=map["observationId"],validForMs=ObservationValidMs,maxUses=MaxObservationUses,coordinateSpace="physical-screen-pixels",matches=matches};
             }
             string hash=obs!=null?obs.ImageHash:null;
             if(scrolls>0&&hash!=null&&hash==lastHash){if(++unchanged>=2)break;} else unchanged=0;
@@ -613,7 +785,14 @@ internal sealed class Engine {
         for(int i=0;i<16;i++){
             var local=p;Native.ScreenToClient(current,ref local);
             IntPtr child=Native.ChildWindowFromPointEx(current,local,7u);
-            if(child==IntPtr.Zero||child==current)break;current=child;
+            if(child==IntPtr.Zero||child==current)break;
+            // Chromium's Chrome_RenderWidgetHostHWND (and Intermediate D3D Window) return HTTRANSPARENT to WM_NCHITTEST
+            // and drop WM_LBUTTONDOWN/WM_KEYDOWN — real mouse & keyboard input must go to the parent Chrome_WidgetWin_1!
+            string cls=Native.Class(child);
+            if(cls=="Chrome_RenderWidgetHostHWND"||cls=="Intermediate D3D Window")break;
+            UIntPtr hit;
+            if(Native.SendMessageTimeout(child,0x0084u,UIntPtr.Zero,Native.Pack(p.X,p.Y),2,80,out hit)!=IntPtr.Zero&&unchecked((long)hit.ToUInt64())==-1L)break;
+            current=child;
         }return current;
     }
     private static bool Above(IntPtr first,IntPtr second){
@@ -659,8 +838,26 @@ internal sealed class Engine {
     }
     private sealed class GestureState {
         internal IntPtr Receiver;internal uint ReceiverPid;internal ObservedWindow Target;
-        internal int Generation,HumanSequence;internal IntPtr Foreground;internal bool WasBehind;
+        internal int Generation,HumanSequence;internal IntPtr Foreground;internal uint LastInputBefore;internal bool WasBehind;
         internal HashSet<uint> Family;internal GuardSession Session;internal long LastFull;internal bool Pending;
+        internal string SuppressedPopup;
+    }
+    /// <summary>Tucks a rogue foreground window back to HWND_BOTTOM and yields OS foreground back to restoreWindow
+    /// from inside the rogue process itself (which holds foreground transfer permission).</summary>
+    private static bool RecoverForeground(IntPtr rogue,IntPtr restoreWindow,GuardSession session){
+        if(rogue==IntPtr.Zero||rogue==restoreWindow||!Native.IsWindow(rogue))return false;
+        bool yielded=false;
+        if(session!=null&&session.Main!=null&&session.Target==rogue){
+            yielded=session.Main.YieldForeground(restoreWindow);
+        }
+        if(!yielded&&ActivationGuard.Available){
+            try{using(var g=new ActivationGuard(rogue,true,250))yielded=g.YieldForeground(restoreWindow);}catch(Fault){}
+        }
+        if((Native.GetWindowLongPtr(rogue,-20).ToInt64()&0x8L)!=0)Native.SetWindowPos(rogue,new IntPtr(-2),0,0,0,0,0x0013);
+        Native.SetWindowPos(rogue,new IntPtr(1),0,0,0,0,0x0013);
+        if(restoreWindow!=IntPtr.Zero&&Native.IsWindow(restoreWindow)&&Native.GetForegroundWindow()!=restoreWindow)Native.SetForegroundWindow(restoreWindow);
+        Thread.Sleep(20);
+        return Native.GetForegroundWindow()==restoreWindow;
     }
     /// <summary>Only the target application taking the foreground or rising above it is interference;
     /// the user switching among unrelated windows is not.</summary>
@@ -672,11 +869,28 @@ internal sealed class Engine {
         }
         return st.WasBehind&&Above(st.Target.Handle,st.Foreground);
     }
-    private void CheckGesture(GestureState st,bool forceFull){
+    private void CheckGesture(GestureState st,bool forceFull,string stage="gesture"){
         Gate(st.Generation);
         if(Human.Sequence!=st.HumanSequence&&InputConflicts(st.Target))throw new Fault("interrupted","检测到目标窗口中的用户输入，后台操作已取消并释放按键。");
         bool full=forceFull||InputTracker.Milliseconds(st.LastFull)>=100;
-        if((full||Native.GetForegroundWindow()!=st.Foreground)&&Interfered(st))throw new Fault("foreground_interference","目标程序抢占了前台或层级，已取消并释放。");
+        if((full||Native.GetForegroundWindow()!=st.Foreground)&&Interfered(st)){
+            IntPtr fgNow=Native.GetForegroundWindow();uint fgPid=0;if(fgNow!=IntPtr.Zero)Native.GetWindowThreadProcessId(fgNow,out fgPid);
+            bool userIdle=Human.Sequence==st.HumanSequence&&(st.LastInputBefore==0||Native.LastInputTick()==st.LastInputBefore);
+            if(userIdle){
+                if(fgNow!=IntPtr.Zero&&fgNow!=st.Foreground){
+                    if(RecoverForeground(fgNow,st.Foreground,st.Session)){
+                        if(fgNow!=st.Target.Handle)st.SuppressedPopup=fgNow.ToInt64().ToString();
+                        if(!st.WasBehind||!Above(st.Target.Handle,st.Foreground))return;
+                    }
+                }
+                if(st.WasBehind&&Above(st.Target.Handle,st.Foreground)){
+                    Native.SetWindowPos(st.Target.Handle,new IntPtr(1),0,0,0,0,0x0013);
+                    if(!Above(st.Target.Handle,st.Foreground)&&Native.GetForegroundWindow()==st.Foreground)return;
+                }
+            }
+            fgNow=Native.GetForegroundWindow();if(fgNow!=IntPtr.Zero)Native.GetWindowThreadProcessId(fgNow,out fgPid);
+            throw new Fault("foreground_interference","目标程序抢占了前台或层级，已取消并释放。 [stage="+stage+" fgBefore="+st.Foreground.ToInt64()+" fgNow="+fgNow.ToInt64()+" fgPid="+fgPid+" target="+st.Target.Handle.ToInt64()+" targetPid="+st.Target.Pid+" above="+Above(st.Target.Handle,st.Foreground)+"]");
+        }
         if(!full)return;
         st.LastFull=InputTracker.Now;
         ValidateTarget(st.Target);
@@ -715,11 +929,12 @@ internal sealed class Engine {
         EmitMouse(st,Native.MOVE,idle,start,0);
         if(humanize)WaitMs(st,30+random.Next(50));
         for(int click=0;click<count;click++){
-            CheckGesture(st,true);
+            CheckGesture(st,true,"before_down");
             bool started=false,uncertain=false;
             try{
                 started=true;MessageButtonHeld=true;heldReceiver=st.Receiver;
                 EmitMouse(st,click==1?twice:down,pressed,last,bit);
+                CheckGesture(st,false,"after_down");
                 if(drag){
                     WaitMs(st,humanize?40+random.Next(60):0);
                     var samples=Motion.Trajectory(path,duration,humanize,random);var clock=Stopwatch.StartNew();
@@ -791,6 +1006,48 @@ internal sealed class Engine {
         }
         Drain(st,FlushTimeoutMs);
     }
+    /// <summary>Best-effort zero-token WGC probe returning full-window hash, localized crop hash, optional pixel diff, and optional local OCR.</summary>
+    private static CaptureImage SampleWindow(ObservedWindow target,Native.Rect? crop,bool runOcr,string ocrQuery,string diffMode=""){
+        if(target==null||!Native.IsWindow(target.Handle)||!Native.IsWindowVisible(target.Handle)||Native.IsIconic(target.Handle))return null;
+        try{
+            Native.Rect r;if(!Native.GetWindowRect(target.Handle,out r)||r.Width<=0||r.Height<=0)return null;
+            return WindowCapture.Capture(target.Handle,r,false,runOcr,ocrQuery??"",1280,"png",crop,"screen",diffMode) as CaptureImage;
+        }catch(Exception){return null;}
+    }
+    internal static bool IsMeaningfulLocalDiff(CaptureImage before,CaptureImage after,bool filterCaretBlink){
+        if(before==null||after==null)return false;
+        if(after.diffPixels>=0){
+            if(after.diffPixels==0)return false;
+            // Filter out 1-3px vertical blinking caret toggles or tiny 1px subpixel jitter so empty shortcuts/types never false-positive!
+            if(filterCaretBlink&&after.diffWidth<=3&&after.diffPixels<=45)return false;
+            return after.diffPixels>=(filterCaretBlink?15:8);
+        }
+        return !string.IsNullOrEmpty(before.cropHash)&&!string.IsNullOrEmpty(after.cropHash)&&after.cropHash!=before.cropHash;
+    }
+    internal static Native.Rect LocalCrop(Native.Point center,int halfW,int halfH){
+        return new Native.Rect{Left=center.X-halfW,Top=center.Y-halfH,Right=center.X+halfW,Bottom=center.Y+halfH};
+    }
+    internal static Native.Rect InputCrop(Native.Point center){
+        // Left-biased strip (-380..+220, ±50) captures left-aligned text in wide input boxes while staying clear of right-hand animated sidebars.
+        return new Native.Rect{Left=center.X-380,Top=center.Y-50,Right=center.X+220,Bottom=center.Y+50};
+    }
+    internal static Native.Rect SpanCrop(Native.Point a,Native.Point b,int pad){
+        int left=Math.Min(a.X,b.X)-pad,top=Math.Min(a.Y,b.Y)-pad,right=Math.Max(a.X,b.X)+pad,bottom=Math.Max(a.Y,b.Y)+pad;
+        return new Native.Rect{Left=left,Top=top,Right=Math.Max(left+32,right),Bottom=Math.Max(top+32,bottom)};
+    }
+    internal static string OcrProbeText(string content){
+        if(string.IsNullOrEmpty(content))return null;
+        var lines=content.Replace("\r\n","\n").Replace('\r','\n').Split('\n');
+        for(int i=lines.Length-1;i>=0;i--){
+            string trimmed=lines[i].Trim();
+            if(trimmed.Length==0)continue;
+            bool hasAlphaNum=false;
+            foreach(char ch in trimmed)if(char.IsLetterOrDigit(ch)){hasAlphaNum=true;break;}
+            if(!hasAlphaNum)continue;
+            return trimmed.Length>12?trimmed.Substring(trimmed.Length-12):trimmed;
+        }
+        return null;
+    }
     private static bool ShouldPause(Exception error,string mode){
         if(mode=="touch")return true;
         var fault=error as Fault;if(fault==null)return true;
@@ -804,7 +1061,7 @@ internal sealed class Engine {
         string mode=Mode;
         int count=click?Json.Number(a,"clickCount",1,3,1):1,hold=click?Json.Number(a,"holdMs",0,5000,0):0;
         if(count>1&&hold>0)throw new Fault("invalid_argument","多击不能同时设置长按。");
-        bool humanize=Json.Flag(a,"humanize",false),keep=Json.Flag(a,"keepObservation",false);
+        bool humanize=Json.Flag(a,"humanize",false),keep=Json.Flag(a,"keepObservation",false),verify=Json.Flag(a,"verify",(click||scroll)&&!keep);
         int modifiers=ModifierMask(a);
         if(mode=="touch"&&(count>1||hold>0||a.ContainsKey("path")||humanize||modifiers!=0||hover))throw new Fault("unsupported","多击、长按、路径、拟人轨迹、修饰键和悬停仅支持后台消息模式。");
         int delta=scroll?Json.Number(a,"delta",-12000,12000,0):0,deltaX=scroll?Json.Number(a,"deltaX",-12000,12000,0):0;
@@ -833,7 +1090,7 @@ internal sealed class Engine {
         if(expected!=target.Handle.ToInt64().ToString())throw new Fault("wrong_target","声明的目标窗口与观察/落点窗口不一致，未发送输入。请重新列出并观察目标窗口。");
         if(FixtureWindow!=IntPtr.Zero&&target.Handle!=FixtureWindow)throw new Fault("unsupported","隔离测试仅允许操作自建测试窗口。");
         if(Mode!=mode)throw new Fault("mode_changed","执行通道已更换，请重新观察。");
-        int uses;lock(sync){uses=++o.Uses;if(!keep||uses>=20)observation=null;}
+        int uses;lock(sync){uses=++o.Uses;if(!keep||uses>=MaxObservationUses)observation=null;}
         var inputFocusBefore=DesktopInventory.ReadForegroundInput();IntPtr foreground=inputFocusBefore.Window;Native.Point cursor;Native.GetCursorPos(out cursor);uint lastInputBefore=Native.LastInputTick();
         bool behindForeground=Above(foreground,target.Handle);
         var family=o.Target!=null?ProcessFamily(target.Pid):null;
@@ -841,8 +1098,16 @@ internal sealed class Engine {
         IntPtr receiver=IntPtr.Zero;Native.Point receiverPoint=new Native.Point();
         object activationReceipt=null;GuardSession session=null;
         X=from.X;Y=from.Y;
+        Native.Rect? localCrop=null;
+        if(verify&&o.Target!=null&&FixtureWindow==IntPtr.Zero){
+            localCrop=drag?SpanCrop(from,to,80):LocalCrop(from,160,80);
+        }
+        CaptureImage beforeSample=(verify&&o.Target!=null&&FixtureWindow==IntPtr.Zero)?SampleWindow(target,localCrop,false,"","save"):null;
+        string suppressedFromGesture=null;
         Native.timeBeginPeriod(1);
+        bool fgLocked=mode=="background"&&o.Target!=null&&Native.LockSetForegroundWindow(1);
         try{
+            if(o.Target!=null&&behindForeground)RegisterBackgroundTarget(target.Pid,foreground);
             if(o.Target!=null&&!hover){
                 if(actionFrames.Count>=64){actionFrames.Clear();actionWindows.Clear();actionPoints.Clear();}
                 actionFrames[target.Handle]=Tuple.Create(target.Pid,o.FrameTimestamp,o.ImageHash);actionWindows[target.Handle]=o.RelatedWindows;actionPoints[target.Handle]=Tuple.Create(kind,from);
@@ -852,13 +1117,23 @@ internal sealed class Engine {
                 if(o.Target!=null)session=AcquireGuards(target);
                 IntPtr child=ChildAt(target.Handle,from);receiver=child;receiverPoint=ClientPoint(child,from);
                 uint receiverPid;Native.GetWindowThreadProcessId(child,out receiverPid);
-                var st=new GestureState{Receiver=child,ReceiverPid=receiverPid,Target=target,Generation=generation,HumanSequence=humanSequence,Foreground=foreground,WasBehind=o.Target!=null&&behindForeground,Family=family,Session=session,LastFull=InputTracker.Now};
-                // Only synthesize WM_ACTIVATE/WM_SETFOCUS on the main window, never on a transient tool popup (which dismisses Qt dropdowns).
-                if(click&&o.Target!=null){if(keyboardReceivers.Count>=64)keyboardReceivers.Clear();keyboardReceivers[target.Handle]=child;if(session!=null&&target.Handle==session.Target)session.EnsureVirtualFocus(child);}
+                var st=new GestureState{Receiver=child,ReceiverPid=receiverPid,Target=target,Generation=generation,HumanSequence=humanSequence,Foreground=foreground,LastInputBefore=lastInputBefore,WasBehind=o.Target!=null&&behindForeground,Family=family,Session=session,LastFull=InputTracker.Now};
+                // Only synthesize WM_ACTIVATE/WM_SETFOCUS for Chromium windows on mouse gestures; Qt/Weixin windows
+                // should not receive synthetic WM_ACTIVATE on a click (which triggers QEvent::WindowActivate foreground raises).
+                if((click||drag)&&o.Target!=null){
+                    if(keyboardReceivers.Count>=64)keyboardReceivers.Clear();keyboardReceivers[target.Handle]=child;
+                    if(lastClickPoints.Count>=64)lastClickPoints.Clear();lastClickPoints[target.Handle]=from;
+                }
+                if((click||drag||scroll||hover)&&o.Target!=null&&session!=null&&target.Handle==session.Target){
+                    bool isChrome=Native.Class(target.Handle).StartsWith("Chrome_",StringComparison.Ordinal);
+                    if(isChrome)session.EnsureVirtualFocus(child,true,true);
+                    else session.Main.SetVirtualFocus(child);
+                }
                 if(scroll)Wheel(st,from,delta,deltaX,modifiers,humanize);
                 else if(hover)Hover(st,path,duration,humanize,modifiers);
                 else MessageGesture(st,path,drag,duration,count,hold,button,modifiers,humanize);
                 delivered=true;
+                suppressedFromGesture=st.SuppressedPopup;
                 if(session!=null)activationReceipt=session.Main.Receipt();
             }else{
                 try{
@@ -881,12 +1156,31 @@ internal sealed class Engine {
                     Touch.Up();delivered=true;
                 }finally{Touch.Cancel();}
             }
-            Thread.Sleep(25);
-            return Receipt(kind,delivered,mode,o,target,inputFocusBefore,cursor,lastInputBefore,behindForeground,family,humanSequence,activationReceipt,receiver,receiverPoint,new{clickCount=count,holdMs=hold,button=button,modifiers=modifiers,humanize=humanize,dragCompleted=drag&&delivered,observationUses=uses,observationReusable=keep&&uses<20});
+            int settleMs=verify?45:15;
+            var settleWatch=Stopwatch.StartNew();
+            while(settleWatch.ElapsedMilliseconds<settleMs){
+                if(o.Target!=null&&family!=null&&Human.Sequence==humanSequence&&(lastInputBefore==0||Native.LastInputTick()==lastInputBefore)){
+                    IntPtr fgCur=Native.GetForegroundWindow();
+                    if(fgCur!=IntPtr.Zero&&fgCur!=foreground){
+                        uint fpid;Native.GetWindowThreadProcessId(fgCur,out fpid);
+                        if(family.Contains(fpid))RecoverForeground(fgCur,foreground,session);
+                    }
+                }
+                Thread.Sleep(6);
+            }
+            bool? screenChanged=null,localChanged=null;
+            if(beforeSample!=null){
+                var afterSample=SampleWindow(target,localCrop,false,"","compare");
+                if(afterSample!=null){
+                    if(!string.IsNullOrEmpty(beforeSample.contentHash)&&!string.IsNullOrEmpty(afterSample.contentHash))screenChanged=afterSample.contentHash!=beforeSample.contentHash;
+                    if(localCrop.HasValue)localChanged=IsMeaningfulLocalDiff(beforeSample,afterSample,false);
+                }
+            }
+            return Receipt(kind,delivered,mode,o,target,inputFocusBefore,cursor,lastInputBefore,behindForeground,family,humanSequence,activationReceipt,receiver,receiverPoint,screenChanged,localChanged,null,suppressedFromGesture,new{clickCount=count,holdMs=hold,button=button,modifiers=modifiers,humanize=humanize,dragCompleted=drag&&delivered,observationUses=uses,observationReusable=keep&&uses<MaxObservationUses});
         }catch(Exception error){if(ShouldPause(error,mode))Pause("动作中断，已暂停。结果可能未完成，请重新观察。");throw;}
-        finally{Native.timeEndPeriod(1);if(session!=null)session.EndAction();}
+        finally{if(fgLocked)Native.LockSetForegroundWindow(2);Native.timeEndPeriod(1);if(session!=null)session.EndAction();}
     }
-    private object Receipt(string kind,bool delivered,string mode,Observation o,ObservedWindow target,DesktopInventory.ForegroundInput inputFocusBefore,Native.Point cursor,uint lastInputBefore,bool behindForeground,HashSet<uint> family,int humanSequence,object activationReceipt,IntPtr receiver,Native.Point receiverPoint,object details){
+    private object Receipt(string kind,bool delivered,string mode,Observation o,ObservedWindow target,DesktopInventory.ForegroundInput inputFocusBefore,Native.Point cursor,uint lastInputBefore,bool behindForeground,HashSet<uint> family,int humanSequence,object activationReceipt,IntPtr receiver,Native.Point receiverPoint,bool? screenChanged,bool? localChanged,bool? textVerified,string suppressedPopupInitial,object details){
         IntPtr foreground=inputFocusBefore.Window;
         Native.Point after;Native.GetCursorPos(out after);uint lastInputAfter=Native.LastInputTick();
         var inputFocusAfter=DesktopInventory.ReadForegroundInput();
@@ -899,13 +1193,12 @@ internal sealed class Engine {
         bool externalInput=Human.Sequence!=humanSequence||(lastInputBefore!=0&&lastInputAfter!=lastInputBefore);
         bool cursorChanged=!externalInput&&(cursor.X!=after.X||cursor.Y!=after.Y);
         bool explicitTarget=o==null||o.Target!=null;
-        string suppressedPopup=null;
-        // If a newly spawned child-process popup (e.g. WeChatAppEx) jumped in front while the user wasn't touching input,
-        // tuck it behind the user's window immediately so the user isn't disturbed and the agent receives the new windowId.
+        string suppressedPopup=suppressedPopupInitial;
+        // If a newly spawned child-process popup (e.g. WeChatAppEx mini-program) or target jumped in front while the user wasn't touching input,
+        // yield foreground back to the user's window from inside the rogue process and tuck it behind immediately!
         if(explicitTarget&&appTookForeground&&!externalInput&&inputFocusAfter.Window!=IntPtr.Zero&&inputFocusAfter.Window!=foreground){
             IntPtr rogue=inputFocusAfter.Window;
-            Native.SetWindowPos(rogue,new IntPtr(1),0,0,0,0,0x0013);
-            Thread.Sleep(20);
+            RecoverForeground(rogue,foreground,guards);
             inputFocusAfter=DesktopInventory.ReadForegroundInput();
             focusChanged=inputFocusAfter.Window!=foreground;
             if(!focusChanged){appTookForeground=false;suppressedPopup=rogue.ToInt64().ToString();keyboardFocusChanged=DesktopInventory.KeyboardFocusChanged(inputFocusBefore,inputFocusAfter);}
@@ -914,7 +1207,20 @@ internal sealed class Engine {
         else if(cursorChanged||(externalInput&&InputConflicts(target)))Pause(externalInput?"检测到目标窗口中的用户输入，已暂停。":"检测到系统指针位置变化，已暂停。");
         else Message=suppressedPopup!=null?"已压回目标新弹出的后台窗口("+suppressedPopup+")；前台保持不变。":focusChanged?"输入已送达；前台由你切换，未受 Agent 影响。":"输入已送达；请重新观察目标窗口确认结果。";
         IntPtr over=Native.WindowFromPoint(new Native.Point(X,Y));IntPtr overRoot=Native.GetAncestor(over,2);
-        return new{inputDelivered=delivered,businessResultVerified=false,action=kind,backend=mode,details=details,buttonReleased=!MessageButtonHeld,focusChanged=focusChanged,foregroundChangedByUser=focusChanged&&!appTookForeground&&externalInput,targetTookForeground=appTookForeground,suppressedPopupWindowId=suppressedPopup,raisedAboveForeground=raisedAboveForeground,backgroundTarget=explicitTarget,targetOccludedAtPoint=explicitTarget&&overRoot!=target.Handle,
+        bool verified=kind=="type"&&localChanged==true&&textVerified==true;
+        string warning=null;
+        if(kind=="type"){
+            if(localChanged==false)warning="Pixels near the input point did not change after typing (even if other parts of the window animated). Focus is likely NOT inside an editable field; click the input box and verify coordinates before retrying.";
+            else if(localChanged==true&&textVerified==false)warning="Pixels near the input point changed (e.g. caret blink, animation, or password mask), but typed text was not confirmed by local OCR. Verify with Snapshot or FindText.";
+            else if(localChanged==null&&screenChanged==false)warning="Window pixels did not change after typing; focus may not be inside an editable field. Click the input box first.";
+            else if(localChanged==null&&screenChanged==true)warning="Window pixels changed, but no input coordinates were recorded to verify the typed text locally; confirm with Snapshot or FindText.";
+        }else if(kind=="key"){
+            if((localChanged==false&&screenChanged!=true)||(localChanged==null&&screenChanged==false))warning="Window pixels did not change after key input; focus may not be in the expected control.";
+            else if(localChanged==false&&screenChanged==true)warning="Pixels near the focused point did not change after key input (other parts of the window animated or changed). Verify selection/focus with Snapshot or FindText.";
+        }else if(screenChanged==false&&localChanged!=true){
+            warning="Window pixels did not change after pointer action; the target control may not have responded or coordinates may be misaligned.";
+        }
+        return new{inputDelivered=delivered,businessResultVerified=verified,screenChanged=screenChanged,localChanged=localChanged,textVerified=textVerified,warning=warning,action=kind,backend=mode,details=details,buttonReleased=!MessageButtonHeld,focusChanged=focusChanged,foregroundChangedByUser=focusChanged&&!appTookForeground&&externalInput,targetTookForeground=appTookForeground,suppressedPopupWindowId=suppressedPopup,raisedAboveForeground=raisedAboveForeground,backgroundTarget=explicitTarget,targetOccludedAtPoint=explicitTarget&&overRoot!=target.Handle,
             backgroundInterferenceFree=explicitTarget&&!appTookForeground&&!raisedAboveForeground&&!cursorChanged&&!(externalInput&&InputConflicts(target))&&(keyboardFocusChanged!=true||(focusChanged&&externalInput)),
             foregroundWindowChanged=focusChanged,keyboardFocusChanged=keyboardFocusChanged,keyboardDeliveryTested=kind=="type"||kind=="key",
             activationProtection=activationReceipt,
@@ -947,9 +1253,13 @@ internal sealed class Engine {
         switch(name.ToLowerInvariant()){
         case "enter":case "return":return 0x0D;case "tab":return 0x09;case "esc":case "escape":return 0x1B;
         case "backspace":case "back":return 0x08;case "delete":case "del":return 0x2E;case "insert":case "ins":return 0x2D;
-        case "home":return 0x24;case "end":return 0x23;case "pageup":case "pgup":return 0x21;case "pagedown":case "pgdn":return 0x22;
+        case "home":return 0x24;case "end":return 0x23;case "pageup":case "page_up":case "pgup":return 0x21;case "pagedown":case "page_down":case "pgdn":return 0x22;
         case "left":case "arrowleft":return 0x25;case "up":case "arrowup":return 0x26;case "right":case "arrowright":return 0x27;case "down":case "arrowdown":return 0x28;
-        case "space":return 0x20;case "capslock":return 0x14;case "apps":case "contextmenu":return 0x5D;case "printscreen":return 0x2C;
+        case "space":case "spacebar":return 0x20;case "capslock":return 0x14;case "apps":case "contextmenu":return 0x5D;case "printscreen":case "prtsc":return 0x2C;
+        case "plus":case "equal":case "equals":return 0xBB;case "add":return 0x6B;
+        case "minus":case "dash":return 0xBD;case "subtract":return 0x6D;
+        case "comma":return 0xBC;case "period":case "dot":return 0xBE;case "slash":return 0xBF;case "backslash":return 0xDC;
+        case "semicolon":return 0xBA;case "quote":case "apostrophe":return 0xDE;case "bracketleft":return 0xDB;case "bracketright":return 0xDD;case "backquote":case "grave":return 0xC0;
         case "shift":return 0x10;case "ctrl":case "control":return 0x11;case "alt":return 0x12;
         }
         if(name.Length>=2&&name.Length<=3&&(name[0]=='F'||name[0]=='f')){int n;if(int.TryParse(name.Substring(1),out n)&&n>=1&&n<=24)return (uint)(0x6F+n);}
@@ -1053,7 +1363,7 @@ internal sealed class Engine {
         string newline=Json.Text(a,"newline","shift+enter");
         KeyStroke newlineStroke=null;
         if(newline!="char")newlineStroke=ParseCombo(newline=="enter"?"Enter":newline);
-        int interval=Json.Number(a,"intervalMs",0,1000,0);bool humanize=Json.Flag(a,"humanize",false);
+        int interval=Json.Number(a,"intervalMs",0,1000,0);bool humanize=Json.Flag(a,"humanize",false);bool verify=Json.Flag(a,"verify",true);
         var receiver=KeyboardReceiver(a,target);
         WaitForIdle(generation,target);
         var inputFocusBefore=DesktopInventory.ReadForegroundInput();IntPtr foreground=inputFocusBefore.Window;Native.Point cursor;Native.GetCursorPos(out cursor);uint lastInputBefore=Native.LastInputTick();
@@ -1062,11 +1372,34 @@ internal sealed class Engine {
         GuardSession session=null;object activationReceipt=null;int sent=0;var held=new List<uint>();
         bool qt=IsQt(receiver)||IsQt(target.Handle);
         GestureState st=null;
+        Native.Point? focusAnchor=null;
+        if(a.ContainsKey("x")||a.ContainsKey("y"))focusAnchor=ReadPoint(a,"x","y");
+        else{
+            Native.Point savedPt;
+            if(lastClickPoints.TryGetValue(target.Handle,out savedPt)&&target.Bounds.Contains(savedPt.X,savedPt.Y))focusAnchor=savedPt;
+            else{
+                uint tpid;uint tthread=Native.GetWindowThreadProcessId(target.Handle,out tpid);
+                var gti=new Native.GuiThreadInfo{Size=(uint)Marshal.SizeOf(typeof(Native.GuiThreadInfo))};
+                if(Native.GetGUIThreadInfo(tthread,ref gti)&&gti.Caret!=IntPtr.Zero&&(gti.CaretBounds.Width>0||gti.CaretBounds.Height>0)){
+                    var cp=new Native.Point((gti.CaretBounds.Left+gti.CaretBounds.Right)/2,(gti.CaretBounds.Top+gti.CaretBounds.Bottom)/2);
+                    if(Native.ClientToScreen(gti.Caret,ref cp)&&target.Bounds.Contains(cp.X,cp.Y))focusAnchor=cp;
+                }
+            }
+        }
+        Native.Rect? localCrop=focusAnchor.HasValue?(Native.Rect?)(text?InputCrop(focusAnchor.Value):LocalCrop(focusAnchor.Value,240,50)):null;
+        CaptureImage beforeSample=null;
         Message="正在后台输入…";
         Native.timeBeginPeriod(1);
+        bool fgLocked=Native.LockSetForegroundWindow(1);
         try{
-            session=AcquireGuards(target);session.Main.SetKeys(true);session.EnsureVirtualFocus(receiver);
-            st=new GestureState{Receiver=receiver,ReceiverPid=receiverPid,Target=target,Generation=generation,HumanSequence=humanSequence,Foreground=foreground,WasBehind=behindForeground,Family=family,Session=session,LastFull=InputTracker.Now};
+            if(behindForeground)RegisterBackgroundTarget(target.Pid,foreground);
+            session=AcquireGuards(target);session.Main.SetKeys(true);session.EnsureVirtualFocus(receiver,!qt,true);
+            // Capture the baseline AFTER virtual focus activation so WM_ACTIVATE/WM_SETFOCUS repaints are never mistaken for keystroke effects!
+            if(verify&&FixtureWindow==IntPtr.Zero){
+                Thread.Sleep(15);
+                beforeSample=SampleWindow(target,localCrop,false,"","save");
+            }
+            st=new GestureState{Receiver=receiver,ReceiverPid=receiverPid,Target=target,Generation=generation,HumanSequence=humanSequence,Foreground=foreground,LastInputBefore=lastInputBefore,WasBehind=behindForeground,Family=family,Session=session,LastFull=InputTracker.Now};
             if(text){
                 for(int i=0;i<content.Length;i++){
                     char c=content[i];
@@ -1088,10 +1421,25 @@ internal sealed class Engine {
             if(st!=null)foreach(var vk in held)try{Native.PostMessage(receiver,Native.KEYUP,new UIntPtr(vk),KeyLParam(vk,true,false));}catch(Exception){}
             if(ShouldPause(error,"background"))Pause("键盘输入中断，已暂停。部分内容可能已输入，请重新观察。");
             throw;
-        }finally{Native.timeEndPeriod(1);if(session!=null)session.EndAction();}
+        }finally{if(fgLocked)Native.LockSetForegroundWindow(2);Native.timeEndPeriod(1);if(session!=null)session.EndAction();}
         if(keyboardReceivers.Count>=64)keyboardReceivers.Clear();keyboardReceivers[target.Handle]=receiver;
-        Thread.Sleep(20);
-        return Receipt(text?"type":"key",true,"background",null,target,inputFocusBefore,cursor,lastInputBefore,behindForeground,family,humanSequence,activationReceipt,receiver,new Native.Point(),new{units=sent,qtKeyRouting=qt,delivery="window-message"});
+        Thread.Sleep(verify?50:15);
+        bool? screenChanged=null,localChanged=null,textVerified=null;
+        int localDiffPixels=-1;string ocrObserved=null;
+        if(beforeSample!=null){
+            string probe=(text&&localCrop.HasValue)?OcrProbeText(content):null;
+            var afterSample=SampleWindow(target,localCrop,!string.IsNullOrEmpty(probe),probe??"","compare");
+            if(afterSample!=null){
+                localDiffPixels=afterSample.diffPixels;
+                if(!string.IsNullOrEmpty(beforeSample.contentHash)&&!string.IsNullOrEmpty(afterSample.contentHash))screenChanged=afterSample.contentHash!=beforeSample.contentHash;
+                if(localCrop.HasValue)localChanged=IsMeaningfulLocalDiff(beforeSample,afterSample,true);
+                if(!string.IsNullOrEmpty(probe)&&afterSample.ocr!=null){
+                    textVerified=afterSample.ocr.matches!=null&&afterSample.ocr.matches.Count>0;
+                    if(textVerified==false&&!string.IsNullOrEmpty(afterSample.ocr.observedText))ocrObserved=afterSample.ocr.observedText;
+                }
+            }
+        }
+        return Receipt(text?"type":"key",true,"background",null,target,inputFocusBefore,cursor,lastInputBefore,behindForeground,family,humanSequence,activationReceipt,receiver,new Native.Point(),screenChanged,localChanged,textVerified,st!=null?st.SuppressedPopup:null,new{units=sent,qtKeyRouting=qt,delivery="window-message",localDiffPixels=localDiffPixels>=0?(int?)localDiffPixels:null,ocrObserved=ocrObserved});
     }
 }
 }

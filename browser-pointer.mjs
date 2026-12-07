@@ -37,6 +37,27 @@ const NAMED_KEYS = {
   down: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
   arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
   space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+  spacebar: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+  plus: { key: '+', code: 'Equal', vk: 187 },
+  equal: { key: '=', code: 'Equal', vk: 187 },
+  equals: { key: '=', code: 'Equal', vk: 187 },
+  add: { key: '+', code: 'NumpadAdd', vk: 107 },
+  minus: { key: '-', code: 'Minus', vk: 189 },
+  dash: { key: '-', code: 'Minus', vk: 189 },
+  subtract: { key: '-', code: 'NumpadSubtract', vk: 109 },
+  comma: { key: ',', code: 'Comma', vk: 188 },
+  period: { key: '.', code: 'Period', vk: 190 },
+  dot: { key: '.', code: 'Period', vk: 190 },
+  slash: { key: '/', code: 'Slash', vk: 191 },
+  backslash: { key: '\\', code: 'Backslash', vk: 220 },
+  semicolon: { key: ';', code: 'Semicolon', vk: 186 },
+  quote: { key: "'", code: 'Quote', vk: 222 },
+  bracketleft: { key: '[', code: 'BracketLeft', vk: 219 },
+  bracketright: { key: ']', code: 'BracketRight', vk: 221 },
+  backquote: { key: '`', code: 'Backquote', vk: 192 },
+  grave: { key: '`', code: 'Backquote', vk: 192 },
+  page_up: { key: 'PageUp', code: 'PageUp', vk: 33 },
+  page_down: { key: 'PageDown', code: 'PageDown', vk: 34 },
   shift: { key: 'Shift', code: 'ShiftLeft', vk: 16 },
   ctrl: { key: 'Control', code: 'ControlLeft', vk: 17 },
   control: { key: 'Control', code: 'ControlLeft', vk: 17 },
@@ -181,7 +202,7 @@ export class BrowserPointer {
     const token = 'browser-' + randomUUID(), at = this.now();
     this.observation = { token, at, viewport, uses: 0 };
     const hash = createHash('sha256').update(picture.data).digest('hex'), changed = hash !== this.lastHash; this.lastHash = hash;
-    return { scope: 'window', capture: 'window', coordinateSpace: 'browser-viewport-css', observationId: token, validForMs: 60000, maxUses: 20, inputAllowed: true, window: { windowId }, screenshot: { mimeType: 'image/png', data: picture.data, x: 0, y: 0, ...size, sourceWidth: viewport.clientWidth, sourceHeight: viewport.clientHeight, scaleX: viewport.clientWidth / size.width, scaleY: viewport.clientHeight / size.height, captureMethod: 'Chrome.Debugger', captureTimestampMs: at, frameChanged: changed } };
+    return { scope: 'window', capture: 'window', coordinateSpace: 'browser-viewport-css', observationId: token, validForMs: 1800000, maxUses: 1000, inputAllowed: true, window: { windowId }, screenshot: { mimeType: 'image/png', data: picture.data, x: 0, y: 0, ...size, sourceWidth: viewport.clientWidth, sourceHeight: viewport.clientHeight, scaleX: viewport.clientWidth / size.width, scaleY: viewport.clientHeight / size.height, captureMethod: 'Chrome.Debugger', captureTimestampMs: at, frameChanged: changed } };
   }
   point(point, viewport) {
     if (!Number.isSafeInteger(point.x) || !Number.isSafeInteger(point.y) || point.x < 0 || point.y < 0 || point.x >= viewport.clientWidth || point.y >= viewport.clientHeight) throw fault('offscreen', 'Point is outside the captured browser viewport.');
@@ -285,7 +306,7 @@ export class BrowserPointer {
     const delta = request.delta ?? 0, deltaX = request.deltaX ?? 0;
     if (request.method === 'scroll' && (!Number.isSafeInteger(delta) || !Number.isSafeInteger(deltaX) || (delta === 0 && deltaX === 0) || Math.abs(delta) > 12000 || Math.abs(deltaX) > 12000)) throw fault('invalid_argument', 'Invalid wheel delta.');
     const observation = this.observation;
-    if (!observation || request.observationId !== observation.token || this.now() - observation.at > 60000) throw fault('stale_observation', 'Use a fresh browser observation.');
+    if (!observation || request.observationId !== observation.token || this.now() - observation.at > 1800000) throw fault('stale_observation', 'Use a fresh browser observation.');
     if (this.uncertain || this.held) throw fault('contact_unreleased', 'A previous browser button release is unconfirmed.');
     const currentViewport = await this.viewport();
     if (!sameViewport(observation.viewport, currentViewport)) throw fault('window_changed', `The browser viewport changed from ${JSON.stringify(observation.viewport)} to ${JSON.stringify(currentViewport)}; observe again.`);
@@ -298,7 +319,7 @@ export class BrowserPointer {
     if (![1, 2, 3].includes(count) || !Number.isInteger(hold) || hold < 0 || hold > 5000 || !Number.isInteger(duration) || (drag && (duration < 50 || duration > 10000)) || (hover && (duration < 0 || duration > 5000)) || (count > 1 && hold)) throw fault('invalid_argument', 'Invalid gesture count or duration.');
     const generation = this.generation, status = await this.gate(generation, null, true), foreground = status;
     observation.uses++;
-    if (!keep || observation.uses >= 20) this.observation = null;
+    if (!keep || observation.uses >= 1000) this.observation = null;
     if (humanize && !hover) {
       for (const p of approachPoints(from, observation.viewport)) {
         await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...p, button: 'none', buttons: 0, modifiers });
@@ -398,6 +419,6 @@ export class BrowserPointer {
     await delay(20); const after = await this.gate(generation, foreground, true);
     const cursorChanged = status?.systemPointer && after?.systemPointer && status.humanInputSequence === after.humanInputSequence && (status.systemPointer.x !== after.systemPointer.x || status.systemPointer.y !== after.systemPointer.y);
     if (cursorChanged) throw fault('cursor_interference', 'Unattributed system cursor movement was observed.');
-    return { inputDelivered: true, businessResultVerified: false, action: request.method, backend: 'browser-pixels', backgroundTarget: true, buttonReleased: !this.held, dragCompleted: drag, humanize, observationUses: observation.uses, observationReusable: keep && observation.uses < 20, focusChanged: false, raisedAboveForeground: false, cursorChangedWithoutHumanInput: false, backgroundInterferenceFree: true };
+    return { inputDelivered: true, businessResultVerified: false, action: request.method, backend: 'browser-pixels', backgroundTarget: true, buttonReleased: !this.held, dragCompleted: drag, humanize, observationUses: observation.uses, observationReusable: keep && observation.uses < 1000, focusChanged: false, raisedAboveForeground: false, cursorChangedWithoutHumanInput: false, backgroundInterferenceFree: true };
   }
 }

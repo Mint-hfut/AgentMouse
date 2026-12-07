@@ -6,7 +6,15 @@ export function browserRouter(nativeCall) {
     try {
       if (request.method === 'status') {
         const result = await nativeCall(request), config = await bridgeConfig();
-        if (result.ok) { let state = { configured: !!config, connected: false }; if (config) { try { state = { configured: true, ...await bridgeRequest(config, '/health') }; } catch {} } result.result = { ...result.result, browser: state }; }
+        if (result.ok) {
+          let state = { configured: !!config, connected: false };
+          if (config) {
+            state.extensionDirectory = config.directory + '\\extension';
+            try { state = { ...state, ...await bridgeRequest(config, '/health') }; } catch {}
+            if (!state.connected) state.hint = 'Load extensionDirectory in chrome://extensions (Developer mode -> Load unpacked) for page-level browser: tabs; native background Chrome clicks/keyboard also work via Chrome_WidgetWin_1.';
+          }
+          result.result = { ...result.result, browser: state };
+        }
         return result;
       }
       if (request.method === 'list_windows') {

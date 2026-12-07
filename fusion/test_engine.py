@@ -54,7 +54,7 @@ class FusionTests(unittest.IsolatedAsyncioTestCase):
             await self.session.action("click", "123", "fixture-token", loc=[30, 40])
         self.client.allowed = True
         await self.session.snapshot("123")
-        self.clock += 61
+        self.clock += 1801
         with self.assertRaisesRegex(ValueError, "stale_observation"):
             await self.session.action("click", "123", "fixture-token", loc=[30, 40])
         self.assertEqual(len(self.client.calls), 2)
@@ -89,6 +89,21 @@ class FusionTests(unittest.IsolatedAsyncioTestCase):
         transport.process.returncode=1
         with self.assertRaisesRegex(ValueError,"worker_disconnected"):
             await transport.call("status")
+
+    async def test_dead_real_worker_resets_for_clean_recovery(self):
+        killed = []
+        class DeadProc:
+            returncode = 1
+            def kill(self):
+                killed.append(True)
+            async def wait(self):
+                return 1
+        transport = AgentMouseClient("node", Path("."))
+        transport.process = DeadProc()
+        with self.assertRaisesRegex(ValueError, "worker_disconnected"):
+            await transport.call("status")
+        # After reporting the disconnect once, the dead process is cleared so the next call respawns cleanly.
+        self.assertIsNone(transport.process)
 
     async def test_desktop_overview_cannot_target_foreground(self):
         await self.session.snapshot(None)

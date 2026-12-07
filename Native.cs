@@ -68,6 +68,8 @@ internal static class Native {
     [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] internal static extern IntPtr GetWindowLongPtr(IntPtr window,int index);
     [DllImport("dwmapi.dll")] internal static extern int DwmGetWindowAttribute(IntPtr window,int attribute,out int value,int size);
     [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] internal static extern bool LockSetForegroundWindow(uint lockCode);
     [DllImport("user32.dll")] internal static extern IntPtr GetWindow(IntPtr window,uint command);
     // Keep pointer observations in physical pixels even across callers with different DPI contexts.
     [DllImport("user32.dll",EntryPoint="GetPhysicalCursorPos")] private static extern bool ReadPhysicalCursor(out Point point);
@@ -91,6 +93,25 @@ internal static class Native {
     [DllImport("user32.dll")] internal static extern uint MapVirtualKey(uint code,uint type);
     [DllImport("winmm.dll")] internal static extern uint timeBeginPeriod(uint period);
     [DllImport("winmm.dll")] internal static extern uint timeEndPeriod(uint period);
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    internal struct StartupInfo {
+        public uint Size;
+        public string Reserved,Desktop,Title;
+        public uint X,Y,XSize,YSize,XCountChars,YCountChars,FillAttribute,Flags;
+        public ushort ShowWindow,Reserved2;
+        public IntPtr ReservedPtr,StdInput,StdOutput,StdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ProcessInfo {
+        public IntPtr Process,Thread;
+        public uint ProcessId,ThreadId;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    internal static extern bool CreateProcess(string application,StringBuilder commandLine,IntPtr procAttr,IntPtr threadAttr,bool inheritHandles,uint flags,IntPtr env,string currentDir,ref StartupInfo startup,out ProcessInfo info);
+    [DllImport("kernel32.dll")] internal static extern bool CloseHandle(IntPtr handle);
+    internal delegate void WinEventProc(IntPtr hook,uint eventType,IntPtr hwnd,int idObject,int idChild,uint thread,uint time);
+    [DllImport("user32.dll")] internal static extern IntPtr SetWinEventHook(uint eventMin,uint eventMax,IntPtr mod,WinEventProc proc,uint idProcess,uint idThread,uint flags);
+    [DllImport("user32.dll")] internal static extern bool UnhookWinEvent(IntPtr hook);
     internal static string Title(IntPtr w){var b=new StringBuilder(512);GetWindowText(w,b,b.Capacity);return b.ToString();}
     internal static string Class(IntPtr w){var b=new StringBuilder(256);GetClassName(w,b,b.Capacity);return b.ToString();}
     internal static IntPtr Pack(int x,int y){return new IntPtr(unchecked((int)(((uint)(ushort)y<<16)|(ushort)x)));}

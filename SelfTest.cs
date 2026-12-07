@@ -388,7 +388,16 @@ internal static class SelfTest {
         e.X=120;e.Y=240;e.Human.TrackPointer(new Native.Point(10,20));e.Human.TrackPointer(new Native.Point(30,40));
         Assert(e.X==120&&e.Y==240,"Human pointer tracking must not change Agent coordinates");
         Assert(e.Human.Sequence==1,"Human pointer motion must be detected");
-        Assert(IntPtr.Size==8&&Marshal.SizeOf(typeof(Native.PointerInfo))==96&&Marshal.SizeOf(typeof(Native.TouchInfo))==144,"Native x64 structure layout");
+        Assert(IntPtr.Size==8&&Marshal.SizeOf(typeof(Native.PointerInfo))==96&&Marshal.SizeOf(typeof(Native.TouchInfo))==144&&Marshal.SizeOf(typeof(Native.StartupInfo))==104,"Native x64 structure layout");
+        Assert(Engine.OcrProbeText("999")=="999"&&Engine.OcrProbeText("line1\n  QQ邮箱  ")=="QQ邮箱"&&Engine.OcrProbeText("   \n  ")==null&&Engine.OcrProbeText("0123456789ABCDEF")=="456789ABCDEF","OcrProbeText extraction failed");
+        var lc=Engine.LocalCrop(new Native.Point(500,300),260,60);Assert(lc.Left==240&&lc.Top==240&&lc.Width==520&&lc.Height==120,"LocalCrop failed");
+        var sc=Engine.SpanCrop(new Native.Point(300,200),new Native.Point(100,220),80);Assert(sc.Left==20&&sc.Top==120&&sc.Right==380&&sc.Bottom==300,"SpanCrop failed");
+        Assert(!Engine.IsMeaningfulLocalDiff(new CaptureImage(),new CaptureImage{diffPixels=0,diffWidth=0,diffHeight=0},true),"Zero diff should be false");
+        Assert(!Engine.IsMeaningfulLocalDiff(new CaptureImage(),new CaptureImage{diffPixels=22,diffWidth=2,diffHeight=18},true),"Blinking caret (2x18) should be filtered out");
+        Assert(Engine.IsMeaningfulLocalDiff(new CaptureImage(),new CaptureImage{diffPixels=120,diffWidth=28,diffHeight=16},true),"Typed text/selection diff should be true");
+        string notepadPath=DesktopInventory.ResolveAppPath("notepad");Assert(File.Exists(notepadPath)&&notepadPath.EndsWith("notepad.exe",StringComparison.OrdinalIgnoreCase),"ResolveAppPath(notepad) failed: "+notepadPath);
+        Expect("app_not_found",()=>DesktopInventory.ResolveAppPath("definitely_missing_app_agentmouse_test_999"));
+        Expect("invalid_argument",()=>DesktopInventory.ResolveAppPath(""));
         Expect("invalid_json",()=>Json.Read("null"));Expect("invalid_json",()=>Json.Read("{"));
         Expect("invalid_argument",()=>e.Dispatch(Json.Read("{\"method\":\"observe\",\"capture\":\"window\"}")));
         Expect("invalid_argument",()=>e.Dispatch(Json.Read("{\"method\":\"observe\",\"capture\":\"window\",\"windowId\":\"123\",\"screenshot\":false}")));
@@ -400,6 +409,8 @@ internal static class SelfTest {
         Expect("incomplete_request",()=>Transport.ReadLine(new StringReader("abc"),5));
         var combo=Engine.ParseCombo("ctrl+shift+F5");Assert(combo.Vk==0x74&&combo.Modifiers==3,"Combo parsing failed");
         var plusCombo=Engine.ParseCombo("ctrl++");Assert((plusCombo.Modifiers&2)!=0&&plusCombo.Char=='+',"Plus combo parsing failed");
+        var namedPlus=Engine.ParseCombo("ctrl+plus");Assert(namedPlus.Vk==0xBB&&namedPlus.Modifiers==2,"ctrl+plus alias failed");
+        var namedMinus=Engine.ParseCombo("ctrl+minus");Assert(namedMinus.Vk==0xBD&&namedMinus.Modifiers==2,"ctrl+minus alias failed");
         var traj=Motion.Trajectory(new List<Native.Point>{new Native.Point(0,0),new Native.Point(200,0)},300,true,new Random(7));
         Assert(traj.Count>=15&&traj[0].P.X==0&&traj[traj.Count-1].P.X==200&&traj[traj.Count-1].P.Y==0,"Humanized trajectory endpoints/density failed");
         Assert(traj.Exists(s=>s.P.X>200),"Humanized trajectory did not include overshoot");
@@ -413,6 +424,35 @@ internal static class SelfTest {
                 var exact=Ocr.Recognize(sample,100,200,"文件传输助手");
                 var ocr=Ocr.Recognize(sample,100,200,"QQ邮箱");
                 Assert(exact.matches.Count>=1&&!exact.matches[0].fuzzy&&ocr.matches.Count>=1&&ocr.matches[0].x>=110&&ocr.matches[0].x<=260&&ocr.matches[0].y>=220&&ocr.matches[0].y<=290,"Local Windows OCR failed: exact="+exact.matches.Count+" fuzzy="+ocr.matches.Count);
+            }
+            // Verify tiled OCR on a large 1400x900 canvas with sparse number cards and single-char Chinese query "第".
+            using(var wide=new Bitmap(1400,900,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using(var g=Graphics.FromImage(wide))
+            using(var font=new Font("Microsoft YaHei UI",28,FontStyle.Bold,GraphicsUnit.Pixel)){
+                g.Clear(Color.White);
+                g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.DrawString("第2页",font,Brushes.Black,80,60);
+                g.DrawString("48291",font,Brushes.Black,260,340);
+                g.DrawString("73915",font,Brushes.Black,980,620);
+                var pageHit=Ocr.Recognize(wide,0,0,"第");
+                var num1=Ocr.Recognize(wide,0,0,"48291");
+                var num2=Ocr.Recognize(wide,0,0,"73915");
+                Assert(pageHit.matches.Count>=1&&num1.matches.Count>=1&&num2.matches.Count>=1,"Tiled OCR failed on large canvas: page="+pageHit.matches.Count+" num1="+num1.matches.Count+" num2="+num2.matches.Count);
+            }
+            // Verify 13-14px input-box digit OCR with 3x strip upscaling + homoglyph + caret-merge matching ("456", "888", "456|", "789").
+            foreach(var spec in new[]{Tuple.Create("Microsoft YaHei UI",14,"456"),Tuple.Create("Microsoft YaHei UI",14,"888"),Tuple.Create("Microsoft YaHei UI",14,"456|"),Tuple.Create("Segoe UI",13,"456|"),Tuple.Create("Segoe UI",13,"789")}){
+                using(var strip=new Bitmap(600,100,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using(var g=Graphics.FromImage(strip))
+                using(var font=new Font(spec.Item1,spec.Item2,FontStyle.Regular,GraphicsUnit.Pixel)){
+                    g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    g.Clear(Color.FromArgb(245,247,250));
+                    g.FillRectangle(Brushes.White,40,30,500,40);
+                    g.DrawRectangle(Pens.DodgerBlue,40,30,500,40);
+                    g.DrawString(spec.Item3,font,Brushes.Black,52,40);
+                    string query=spec.Item3.TrimEnd('|');
+                    var hit=Ocr.Recognize(strip,0,0,query);
+                    Assert(hit.matches.Count>=1,"Small input-box OCR failed for "+spec.Item1+" "+spec.Item2+"px \""+spec.Item3+"\" (observed=\""+hit.observedText+"\")");
+                }
             }
         }
         Console.WriteLine("PASS visibility, independent Agent coordinates, input tracking, x64 layouts, humanized motion, key combo parser, local Windows OCR ("+Ocr.Available+"), request validation and paused-action rejection; no GUI or input was started");return 0;

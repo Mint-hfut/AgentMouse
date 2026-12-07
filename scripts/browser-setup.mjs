@@ -19,6 +19,10 @@ export async function setupBrowserBridge({ sourceRoot, home = homedir(), env = p
   if (!port) { const probe = createServer(); await new Promise((done, fail) => { probe.once('error', fail); probe.listen(0, '127.0.0.1', done); }); port = probe.address().port; await new Promise(done => probe.close(done)); }
   const controllerRoot = join(stateRoot, 'controller'); await mkdir(join(controllerRoot, 'dist'), { recursive: true });
   for (const file of ['mcp-server.mjs', 'dist/AgentMouse.exe', 'dist/AgentMouse.Cli.exe']) await cp(join(sourceRoot, file), join(controllerRoot, file));
+  try {
+    const { guardFiles } = await import('./build-guard.mjs');
+    for (const file of guardFiles(sourceRoot)) { await mkdir(join(controllerRoot, file, '..'), { recursive: true }); await cp(join(sourceRoot, file), join(controllerRoot, file)); }
+  } catch {}
   for (const file of ['bridge-server.mjs', 'browser-pointer.mjs', 'scripts/bridge-daemon.mjs']) await cp(join(sourceRoot, file), join(stateRoot, file.split('/').at(-1)));
   await cp(join(sourceRoot, 'browser-extension'), join(stateRoot, 'extension'), { recursive: true });
   const config = { version: manifest.version_name || manifest.version, port, token: previous?.token || randomBytes(32).toString('hex'), extensionId, controllerRoot, node: process.execPath };

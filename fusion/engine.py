@@ -9,7 +9,7 @@ class FusionSession:
         self.observation = None
         self.busy = False
 
-    async def snapshot(self, window_id=None, use_ui_tree=False, max_dimension=1280, image_format="png", region=None, ocr=False, query=None, include_image=True):
+    async def snapshot(self, window_id=None, use_ui_tree=False, max_dimension=1280, image_format="png", region=None, region_space="window", ocr=False, query=None, include_image=True):
         if self.busy:
             raise ValueError("input_busy: wait for the active gesture or pause it")
         self.observation = None
@@ -25,6 +25,8 @@ class FusionSession:
             observe_args["format"] = image_format
         if region:
             observe_args["region"] = region
+            if region_space != "window":
+                observe_args["regionSpace"] = region_space
         if ocr:
             observe_args["ocr"] = True
         if query:
@@ -42,7 +44,7 @@ class FusionSession:
         self.observation = {"window_id": window_id, "token": result["observationId"], "at": self.now(), "result": result, "uses": 0}
         return result
 
-    async def find_text(self, window_id, query="", region=None, scroll_loc=None, delta=-360, max_scrolls=12, delay_ms=220):
+    async def find_text(self, window_id, query="", region=None, region_space="window", scroll_loc=None, delta=-360, max_scrolls=12, delay_ms=220):
         if self.busy:
             raise ValueError("input_busy: wait for the active gesture or pause it")
         self.observation = None
@@ -54,6 +56,8 @@ class FusionSession:
                 payload = {"windowId": window_id, "query": query, "x": scroll_loc[0], "y": scroll_loc[1], "delta": delta, "maxScrolls": max_scrolls, "delayMs": delay_ms}
                 if region:
                     payload["region"] = region
+                    if region_space != "window":
+                        payload["regionSpace"] = region_space
                 result = await self.client.call("scroll_find", **payload)
             else:
                 payload = {"windowId": window_id}
@@ -61,6 +65,8 @@ class FusionSession:
                     payload["query"] = query
                 if region:
                     payload["region"] = region
+                    if region_space != "window":
+                        payload["regionSpace"] = region_space
                 result = await self.client.call("read_text", **payload)
         finally:
             self.busy = False
@@ -70,7 +76,7 @@ class FusionSession:
 
     def resolve(self, window_id, observation_id, loc=None, label=None):
         observation = self.observation
-        if not observation or observation_id != observation["token"] or self.now() - observation["at"] > 60:
+        if not observation or observation_id != observation["token"] or self.now() - observation["at"] > 1800:
             raise ValueError("stale_observation: take a fresh Snapshot/Screenshot")
         if not window_id or window_id != observation["window_id"]:
             raise ValueError("wrong_target: the action must address the same explicit window as its image")
@@ -96,7 +102,7 @@ class FusionSession:
         arguments = self.resolve(window_id, observation_id, loc, label)
         keep = bool(options.get("keepObservation"))
         self.observation["uses"] += 1
-        if not keep or self.observation["uses"] >= 20:
+        if not keep or self.observation["uses"] >= 1000:
             self.observation = None
         self.busy = True
         try:

@@ -13,6 +13,8 @@ internal sealed class MainForm : Form {
     private readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
     private bool hotkey,hiddenIdle,everArmed;
     private long pausedAt;
+    private Native.WinEventProc sentinelCallback;
+    private IntPtr sentinelFgHook,sentinelShowHook;
 
     internal MainForm(string pipe){
         server=new Transport(engine,pipe);
@@ -46,8 +48,8 @@ internal sealed class MainForm : Form {
                 everArmed=true;pausedAt=0;
                 if(engine.Busy){
                     if(hiddenIdle){PositionInCorner();Native.ShowWindow(Handle,4);hiddenIdle=false;}
-                }else if(engine.IdleSeconds>120.0){
-                    // Only auto-pause after 2 full minutes with no tool calls (task truly ended).
+                }else if(engine.IdleSeconds>180.0){
+                    // Only auto-pause after 3 full minutes with no tool calls.
                     engine.Pause("空闲超时，已自动暂停。");
                 }else if(!hiddenIdle&&engine.IdleSeconds>5.0){
                     // Hide the floating window between LLM turns WITHOUT disarming, so thinking >5s never interrupts the agent.
@@ -59,7 +61,7 @@ internal sealed class MainForm : Form {
                 if(!hiddenIdle&&InputTracker.Milliseconds(pausedAt)>600){
                     Native.ShowWindow(Handle,0);
                     hiddenIdle=true;
-                }else if(hiddenIdle&&engine.IdleSeconds>300.0){
+                }else if(hiddenIdle&&engine.IdleSeconds>900.0){
                     Close();return;
                 }
             }
@@ -91,6 +93,11 @@ internal sealed class MainForm : Form {
         if(!hotkey){hotkey=Native.RegisterHotKey(Handle,1,0x4007,0x50);engine.PauseShortcut="Ctrl + Alt + Shift + P";}
         if(!hotkey){hotkey=Native.RegisterHotKey(Handle,1,0x4007,0x79);engine.PauseShortcut="Ctrl + Alt + Shift + F10";}
         if(!hotkey)engine.PauseShortcut="状态窗口的终止按钮";
+        sentinelCallback=delegate(IntPtr hook,uint eventType,IntPtr hwnd,int idObject,int idChild,uint thread,uint time){
+            if(idObject==0&&idChild==0)engine.HandleSentinelEvent(eventType,hwnd);
+        };
+        sentinelFgHook=Native.SetWinEventHook(0x0003u,0x0003u,IntPtr.Zero,sentinelCallback,0,0,0x0002u);
+        sentinelShowHook=Native.SetWinEventHook(0x8002u,0x8002u,IntPtr.Zero,sentinelCallback,0,0,0x0002u);
         server.Start();timer.Start();base.OnShown(e);
     }
     protected override void WndProc(ref System.Windows.Forms.Message m){
@@ -106,6 +113,8 @@ internal sealed class MainForm : Form {
         engine.Stopped=true;engine.Pause("已手动终止操作。");timer.Stop();stop.Enabled=false;
     }
     protected override void OnFormClosed(FormClosedEventArgs e){
+        if(sentinelFgHook!=IntPtr.Zero){Native.UnhookWinEvent(sentinelFgHook);sentinelFgHook=IntPtr.Zero;}
+        if(sentinelShowHook!=IntPtr.Zero){Native.UnhookWinEvent(sentinelShowHook);sentinelShowHook=IntPtr.Zero;}
         server.Dispose();timer.Dispose();details.Dispose();
         if(hotkey)Native.UnregisterHotKey(Handle,1);
         base.OnFormClosed(e);

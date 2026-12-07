@@ -11,7 +11,7 @@ using System.Threading;
 namespace AgentPointer {
 // Direct WinRT/D3D11 ABI keeps the .NET Framework build independent of Windows SDK/WinMD packages.
 internal static class WindowCapture {
-    internal const int SettleMilliseconds=60;
+    internal const int SettleMilliseconds=25;
     [StructLayout(LayoutKind.Sequential)] private struct Size {internal int Width,Height;}
     [StructLayout(LayoutKind.Sequential)] private struct Texture {internal uint Width,Height,Mips,Array,Format,Samples,Quality,Usage,Bind,Access,Misc;}
     [StructLayout(LayoutKind.Sequential)] private struct Mapped {internal IntPtr Data;internal uint Pitch,Depth;}
@@ -64,10 +64,11 @@ internal static class WindowCapture {
     private static StreamReader daemonOut;
     private static volatile bool daemonBusy;
     internal static bool HelperActive {get{lock(helperLock)return (helper!=null&&!helper.HasExited)||daemonBusy;}}
-    internal static object Capture(IntPtr window,Native.Rect outer,bool includeImage=true,bool runOcr=false,string ocrQuery="",int maxDimension=1280,string format="png",Native.Rect? crop=null){
+    internal static object Capture(IntPtr window,Native.Rect outer,bool includeImage=true,bool runOcr=false,string ocrQuery="",int maxDimension=1280,string format="png",Native.Rect? crop=null,string cropSpace="window",string diffMode=""){
         uint pid;Native.GetWindowThreadProcessId(window,out pid);
         var req=new Dictionary<string,object>{{"windowId",window.ToInt64().ToString()},{"pid",(int)pid},{"x",outer.Left},{"y",outer.Top},{"width",outer.Width},{"height",outer.Height},{"includeImage",includeImage},{"ocr",runOcr},{"query",ocrQuery??""},{"maxDimension",maxDimension},{"format",format??"png"}};
-        if(crop.HasValue){req["cropX"]=crop.Value.Left;req["cropY"]=crop.Value.Top;req["cropW"]=crop.Value.Width;req["cropH"]=crop.Value.Height;}
+        if(!string.IsNullOrEmpty(diffMode))req["diffMode"]=diffMode;
+        if(crop.HasValue){req["cropX"]=crop.Value.Left;req["cropY"]=crop.Value.Top;req["cropW"]=crop.Value.Width;req["cropH"]=crop.Value.Height;req["cropSpace"]=cropSpace??"window";}
         string request=Json.Write(req);
         var response=Json.Read(RequestDaemon(request,4500),32*1024*1024);
         if(!Json.Flag(response,"ok",false)){
@@ -113,8 +114,9 @@ internal static class WindowCapture {
             var owned=new List<IntPtr>();
             try{
                 CreateDevice(out device,out context,out direct,owned);
+                using(var stdin=new StreamReader(Console.OpenStandardInput(),new System.Text.UTF8Encoding(false))){
                 string line;
-                while((line=Console.ReadLine())!=null){
+                while((line=stdin.ReadLine())!=null){
                     if(string.IsNullOrWhiteSpace(line))continue;
                     try{
                         var req=Json.Read(line);
@@ -123,6 +125,7 @@ internal static class WindowCapture {
                         var fault=ex as Fault;
                         Console.WriteLine(Json.Write(new{ok=false,error=new{code=fault==null?"capture_unavailable":fault.Code,message=ex.Message}}));
                     }
+                }
                 }
             }catch(Exception ex){failure=ex;code=1;}
             finally{
@@ -177,7 +180,7 @@ internal static class WindowCapture {
     }
     private sealed class CaptureOptions {
         internal bool IncludeImage=true,RunOcr;
-        internal string Query="",Format="png";
+        internal string Query="",Format="png",DiffMode="";
         internal int MaxDimension=1280;
         internal Native.Rect? Crop;
         internal static CaptureOptions Parse(Dictionary<string,object> r){
@@ -186,16 +189,23 @@ internal static class WindowCapture {
                 RunOcr=Json.Flag(r,"ocr",false),
                 Query=Json.Text(r,"query",""),
                 MaxDimension=Json.Number(r,"maxDimension",200,4096,1280),
-                Format=Json.Text(r,"format","png")
+                Format=Json.Text(r,"format","png"),
+                DiffMode=Json.Text(r,"diffMode","")
             };
             if(r.ContainsKey("cropW")){
-                int cx=Json.Number(r,"cropX",0,50000,0),cy=Json.Number(r,"cropY",0,50000,0);
+                int cx=Json.Number(r,"cropX",-50000,50000,0),cy=Json.Number(r,"cropY",-50000,50000,0);
                 int cw=Json.Number(r,"cropW",16,50000),ch=Json.Number(r,"cropH",16,50000);
                 o.Crop=new Native.Rect{Left=cx,Top=cy,Right=cx+cw,Bottom=cy+ch};
+                o.CropScreen=Json.Text(r,"cropSpace","window")=="screen";
             }
             return o;
         }
+        internal bool CropScreen;
     }
+    // Single-slot in-memory baseline crop cached inside the persistent capture daemon for <0.5ms real pixel-diff filtering.
+    private static IntPtr diffBaselineWindow;
+    private static int diffBaselineX,diffBaselineY,diffBaselineW,diffBaselineH;
+    private static byte[] diffBaselineBytes;
     private static object CaptureWithDevice(Dictionary<string,object> request,IntPtr device,IntPtr context,IntPtr direct){
         long id;if(!long.TryParse(Json.Text(request,"windowId",""),out id)||id<=0)throw new Fault("invalid_argument","An exact capture window is required.");
         var window=new IntPtr(id);uint pid;Native.GetWindowThreadProcessId(window,out pid);
@@ -284,6 +294,7 @@ internal static class WindowCapture {
         Func<IntPtr,IntPtr> keep=delegate(IntPtr value){if(value==IntPtr.Zero)throw new Fault("capture_unavailable","A frame object was unavailable.");owned.Add(value);return value;};
         try{
             long start=InputTracker.Now,firstFrameAt=0;int frames=0;
+            bool singleFrameFast=opts.DiffMode=="save"||opts.DiffMode=="compare";
             while(InputTracker.Milliseconds(start)<2200){
                 IntPtr next;Check(Method<GetObject>(pool,7)(pool,out next),"TryGetNextFrame");
                 if(next!=IntPtr.Zero){
@@ -291,8 +302,8 @@ internal static class WindowCapture {
                     active.Frame=frame=next;changed=true;frames++;
                     if(firstFrameAt==0)firstFrameAt=InputTracker.Now;
                 }
-                if(frame!=IntPtr.Zero&&(frames>=2||InputTracker.Milliseconds(firstFrameAt)>=SettleMilliseconds))break;
-                Thread.Sleep(4);
+                if(frame!=IntPtr.Zero&&(singleFrameFast||frames>=2||InputTracker.Milliseconds(firstFrameAt)>=SettleMilliseconds))break;
+                Thread.Sleep(2);
             }
             if(frame==IntPtr.Zero)throw new Fault("capture_unavailable","Windows Graphics Capture produced no frame; the window was not activated.");
             IntPtr surface;Check(Method<GetObject>(frame,6)(frame,out surface),"Capture surface");keep(surface);
@@ -312,38 +323,73 @@ internal static class WindowCapture {
             Check(Method<MapResource>(context,14)(context,staging,0,1,0,out mapped),"Read capture pixels");
             try{
                 if(mapped.Data==IntPtr.Zero||mapped.Pitch<(uint)width*4)throw new Fault("capture_unavailable","Invalid mapped capture buffer.");
+                int cropX=0,cropY=0,cropW=width,cropH=height;
+                bool hasCrop=false;
+                if(opts.Crop.HasValue){
+                    var c=opts.Crop.Value;
+                    int relX=opts.CropScreen?c.Left-source.Left:c.Left;
+                    int relY=opts.CropScreen?c.Top-source.Top:c.Top;
+                    cropX=Math.Max(0,Math.Min(width-1,relX));cropY=Math.Max(0,Math.Min(height-1,relY));
+                    cropW=Math.Max(1,Math.Min(width-cropX,c.Width));cropH=Math.Max(1,Math.Min(height-cropY,c.Height));
+                    hasCrop=cropX!=0||cropY!=0||cropW!=width||cropH!=height;
+                }
                 using(var fullBitmap=new Bitmap(width,height,PixelFormat.Format32bppArgb)){
                     var bits=fullBitmap.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format32bppArgb);
-                    byte[] hashSample;
+                    byte[] hashSample,cropHashSample=null;
+                    byte[] cropPixels=null;
+                    bool trackCropPixels=hasCrop&&(opts.DiffMode=="save"||opts.DiffMode=="compare")&&(long)cropW*cropH<=2000000;
+                    if(trackCropPixels)cropPixels=new byte[checked(cropW*cropH*4)];
                     try{
                         var row=new byte[checked(width*4)];
-                        using(var sha=System.Security.Cryptography.SHA256.Create()){
-                            int strideStep=Math.Max(1,height/64);
+                        using(var sha=System.Security.Cryptography.SHA256.Create())
+                        using(var cropSha=hasCrop?System.Security.Cryptography.SHA256.Create():null){
+                            int strideStep=2,cropByteOffset=cropX*4,cropByteLen=cropW*4,cropEndY=cropY+cropH;
                             for(int y=0;y<height;y++){
                                 Marshal.Copy(IntPtr.Add(mapped.Data,checked(y*(int)mapped.Pitch)),row,0,row.Length);
                                 Marshal.Copy(row,0,IntPtr.Add(bits.Scan0,y*bits.Stride),row.Length);
                                 if(y%strideStep==0)sha.TransformBlock(row,0,row.Length,null,0);
+                                if(cropSha!=null&&y>=cropY&&y<cropEndY){
+                                    cropSha.TransformBlock(row,cropByteOffset,cropByteLen,null,0);
+                                    if(cropPixels!=null)Buffer.BlockCopy(row,cropByteOffset,cropPixels,(y-cropY)*cropByteLen,cropByteLen);
+                                }
                             }
                             sha.TransformFinalBlock(new byte[0],0,0);
                             hashSample=sha.Hash;
+                            if(cropSha!=null){cropSha.TransformFinalBlock(new byte[0],0,0);cropHashSample=cropSha.Hash;}
                         }
                     }finally{fullBitmap.UnlockBits(bits);}
-                    string rawHash=BitConverter.ToString(hashSample).Replace("-","").ToLowerInvariant();
-                    int cropX=0,cropY=0,cropW=width,cropH=height;
-                    if(opts.Crop.HasValue){
-                        var c=opts.Crop.Value;
-                        cropX=Math.Max(0,Math.Min(width-1,c.Left));cropY=Math.Max(0,Math.Min(height-1,c.Top));
-                        cropW=Math.Max(1,Math.Min(width-cropX,c.Width));cropH=Math.Max(1,Math.Min(height-cropY,c.Height));
+                    int diffPixels=-1,diffW=0,diffH=0;
+                    if(opts.DiffMode=="save"){
+                        diffBaselineWindow=window;diffBaselineX=cropX;diffBaselineY=cropY;diffBaselineW=cropW;diffBaselineH=cropH;diffBaselineBytes=cropPixels;
+                    }else if(opts.DiffMode=="compare"&&cropPixels!=null&&diffBaselineBytes!=null&&diffBaselineWindow==window&&diffBaselineX==cropX&&diffBaselineY==cropY&&diffBaselineW==cropW&&diffBaselineH==cropH&&diffBaselineBytes.Length==cropPixels.Length){
+                        int minX=cropW,minY=cropH,maxX=-1,maxY=-1,changedCount=0;
+                        int rowBytes=cropW*4;
+                        for(int cy=0;cy<cropH;cy++){
+                            int baseOff=cy*rowBytes;
+                            for(int cx=0;cx<cropW;cx++){
+                                int idx=baseOff+cx*4;
+                                int d=Math.Abs(cropPixels[idx]-diffBaselineBytes[idx])+Math.Abs(cropPixels[idx+1]-diffBaselineBytes[idx+1])+Math.Abs(cropPixels[idx+2]-diffBaselineBytes[idx+2]);
+                                if(d>=45){
+                                    changedCount++;
+                                    if(cx<minX)minX=cx;if(cx>maxX)maxX=cx;
+                                    if(cy<minY)minY=cy;if(cy>maxY)maxY=cy;
+                                }
+                            }
+                        }
+                        diffPixels=changedCount;
+                        if(changedCount>0){diffW=maxX-minX+1;diffH=maxY-minY+1;}
                     }
+                    string rawHash=BitConverter.ToString(hashSample).Replace("-","").ToLowerInvariant();
+                    string cropHash=cropHashSample!=null?BitConverter.ToString(cropHashSample).Replace("-","").ToLowerInvariant():rawHash;
                     Bitmap targetBmp=fullBitmap;bool disposeTarget=false;
-                    if(cropX!=0||cropY!=0||cropW!=width||cropH!=height){
+                    if(hasCrop){
                         targetBmp=fullBitmap.Clone(new Rectangle(cropX,cropY,cropW,cropH),PixelFormat.Format32bppArgb);disposeTarget=true;
                     }
                     try{
                         int originX=source.Left+cropX,originY=source.Top+cropY;
                         OcrOutput ocr=opts.RunOcr?Ocr.Recognize(targetBmp,originX,originY,opts.Query):null;
                         if(!opts.IncludeImage){
-                            return new CaptureImage{mimeType=null,data=null,contentHash=rawHash,x=originX,y=originY,width=cropW,height=cropH,sourceWidth=cropW,sourceHeight=cropH,scaleX=1.0,scaleY=1.0,captureMethod="Windows.Graphics.Capture",frameTimestamp100ns=timestamp,frameChanged=changed,ocr=ocr};
+                            return new CaptureImage{mimeType=null,data=null,contentHash=rawHash,cropHash=cropHash,diffPixels=diffPixels,diffWidth=diffW,diffHeight=diffH,x=originX,y=originY,width=cropW,height=cropH,sourceWidth=cropW,sourceHeight=cropH,scaleX=1.0,scaleY=1.0,captureMethod="Windows.Graphics.Capture",frameTimestamp100ns=timestamp,frameChanged=changed,ocr=ocr};
                         }
                         double areaScale=Math.Min(1,Math.Sqrt(4000000.0/((long)cropW*cropH)));
                         double dimScale=opts.MaxDimension>0?Math.Min(1,(double)opts.MaxDimension/Math.Max(cropW,cropH)):1;
@@ -354,7 +400,7 @@ internal static class WindowCapture {
                             if(w==cropW&&h==cropH){SaveEncoded(targetBmp,bytes,opts.Format,out mime);}
                             else{using(var resized=new Bitmap(w,h))using(var graphics=Graphics.FromImage(resized)){graphics.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;graphics.DrawImage(targetBmp,new Rectangle(0,0,w,h));SaveEncoded(resized,bytes,opts.Format,out mime);}}
                             byte[] encoded=bytes.ToArray();string hash;using(var sha=System.Security.Cryptography.SHA256.Create())hash=BitConverter.ToString(sha.ComputeHash(encoded)).Replace("-","").ToLowerInvariant();
-                            return new CaptureImage{mimeType=mime,data=Convert.ToBase64String(encoded),contentHash=hash,x=originX,y=originY,width=w,height=h,sourceWidth=cropW,sourceHeight=cropH,scaleX=(double)cropW/w,scaleY=(double)cropH/h,captureMethod="Windows.Graphics.Capture",frameTimestamp100ns=timestamp,frameChanged=changed,ocr=ocr};
+                            return new CaptureImage{mimeType=mime,data=Convert.ToBase64String(encoded),contentHash=hash,cropHash=cropHash,diffPixels=diffPixels,diffWidth=diffW,diffHeight=diffH,x=originX,y=originY,width=w,height=h,sourceWidth=cropW,sourceHeight=cropH,scaleX=(double)cropW/w,scaleY=(double)cropH/h,captureMethod="Windows.Graphics.Capture",frameTimestamp100ns=timestamp,frameChanged=changed,ocr=ocr};
                         }
                     }finally{if(disposeTarget)targetBmp.Dispose();}
                 }

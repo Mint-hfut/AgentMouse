@@ -78,14 +78,14 @@ def create_server(runtime, node, version):
     mcp = FastMCP("agentmouse", version=version, lifespan=lifespan, instructions=(
         "Windows-MCP + AgentMouse fusion. Mouse input always uses the independent background engine. "
         "To start or enable AgentMouse, ALWAYS call the pointer_open(allow_input=true) tool directly — NEVER search disk or launch AgentMouse.exe manually. "
-        "Use App/list or pointer_list_apps to discover running apps before launching. "
-        "Snapshot(window_id) returns a real target image and target-scoped Windows-MCP control labels. "
-        "Each mouse action requires that exact window_id and observation_id (pass keep_observation=True to chain actions on an unchanged window); reobserve to verify outcomes. "
-        "Global snapshots are orientation only. Never silently use the foreground app. "
-        "To save tokens (80-95%), prefer FindText (local Windows OCR, zero image tokens) to locate text/buttons or scroll-search lists in one call, "
-        "and pass keep_observation=True to chain clicks/types without retaking screenshots; use format='jpeg', max_dimension=1024-1280, or region crops when a visual image is needed. "
-        "Type, Shortcut, MultiSelect and MultiEdit operate strictly on the explicit background window_id using virtual modifiers and window/CDP messages without touching user focus or clipboard. "
-        "System commands and clipboard remain real shared Windows operations. Pause after input/capture work."
+        "Use App(mode='list'|'find') or pointer_list_apps to discover running apps first. "
+        "CRITICAL: NEVER launch, open, or activate ANY desktop app (WeChat/微信, Chrome, Edge, Notepad, etc.) via PowerShell, Bash, cmd, explorer, or Start-Process — those always steal user foreground! "
+        "ALWAYS use App(mode='launch', target='微信'|'chrome', url='...') (which automatically background-restores an existing tray/minimized window or launches strictly in the background) or App(mode='find') + App(mode='show'). "
+        "SPEED & LOW-TOKEN RULE (Codex-style fast execution): NEVER take a screenshot after every single click! "
+        "Use Batch(window_id, observation_id, steps=[...], screenshot_after=True) to execute multi-step sequences (click + type + key + drag + wait) in ONE tool call with ZERO intermediate screenshots. "
+        "Click, Move, and Scroll keep observation_id reusable by default (keep_observation=True) so you can chain actions continuously without re-screenshotting; only retake a Screenshot/FindText when the layout genuinely changes or to verify final state. "
+        "Prefer FindText (local Windows OCR, zero image tokens) to locate text/buttons or scroll-search lists in one call; use format='jpeg', max_dimension=1024-1280, or region crops when a visual image is needed. "
+        "Type, Shortcut, MultiSelect, MultiEdit and Batch operate strictly on the explicit background window_id without touching user focus or clipboard. Pause after input/capture work."
     ))
 
     # Keep upstream system tools; do not start its physical-input hooks, overlay or ownership controller.
@@ -122,32 +122,32 @@ def create_server(runtime, node, version):
         data = image.pop("data")
         return [TextContent(type="text", text=json.dumps({**result, "screenshot": image}, ensure_ascii=True)), ImageContent(type="image", mimeType=image["mimeType"], data=data)]
 
-    @mcp.tool(name="Snapshot", description="Real background HWND/browser image (default max_dimension=1280 to save tokens; supports jpeg, region=[x,y,w,h] crop, and ocr=True/include_image=False for zero image tokens) plus optional UIAutomation labels. Returns observationId.")
+    @mcp.tool(name="Snapshot", description="Real background HWND/browser image (default max_dimension=1280; supports format='jpeg', region=[x,y,w,h] in physical pixels relative to window origin or region_space='screen', and ocr=True/include_image=False for zero image tokens). Map image pixels via screenX=screenshot.x+round(imgX*scaleX). Returns a 5-minute observationId.")
     @json_errors
-    async def snapshot(window_id: str | None = None, use_ui_tree: bool = False, max_dimension: int = 1280, format: Literal["png", "jpeg"] = "png", region: list[int] | None = None, ocr: bool = False, query: str | None = None, include_image: bool = True):
+    async def snapshot(window_id: str | None = None, use_ui_tree: bool = False, max_dimension: int = 1280, format: Literal["png", "jpeg"] = "png", region: list[int] | None = None, region_space: Literal["window", "screen"] = "window", ocr: bool = False, query: str | None = None, include_image: bool = True):
         if window_id:
             await check_target(window_id)
-        return image_result(await session.snapshot(window_id, use_ui_tree, max_dimension=max_dimension, image_format=format, region=parse_region(region), ocr=ocr, query=query, include_image=include_image))
+        return image_result(await session.snapshot(window_id, use_ui_tree, max_dimension=max_dimension, image_format=format, region=parse_region(region), region_space=region_space, ocr=ocr, query=query, include_image=include_image))
 
-    @mcp.tool(name="Screenshot", description="Real background image for window_id (default max_dimension=1280; supports format='jpeg' and region=[x,y,w,h] crop to cut vision tokens). Returns observationId and coordinateSpace.")
+    @mcp.tool(name="Screenshot", description="Real background image for window_id (default max_dimension=1280; supports format='jpeg' and region=[x,y,w,h] in window-relative physical pixels or region_space='screen'). Map image pixels via screenX=screenshot.x+round(imgX*scaleX). Returns a 5-minute observationId.")
     @json_errors
-    async def screenshot(window_id: str | None = None, max_dimension: int = 1280, format: Literal["png", "jpeg"] = "png", region: list[int] | None = None):
+    async def screenshot(window_id: str | None = None, max_dimension: int = 1280, format: Literal["png", "jpeg"] = "png", region: list[int] | None = None, region_space: Literal["window", "screen"] = "window"):
         if window_id:
             await check_target(window_id)
-        return image_result(await session.snapshot(window_id, False, max_dimension=max_dimension, image_format=format, region=parse_region(region)))
+        return image_result(await session.snapshot(window_id, False, max_dimension=max_dimension, image_format=format, region=parse_region(region), region_space=region_space))
 
-    @mcp.tool(name="FindText", description="FAST LOW-TOKEN local Windows OCR on a background native window (zero image tokens!). Omit query to read all visible text with (x,y) coordinates; provide query to locate exact matches; also pass scroll_loc=[x,y] to automatically scroll a list (e.g. WeChat chats) until query appears in ONE call. Returns a valid observationId ready for Click.")
+    @mcp.tool(name="FindText", description="FAST LOW-TOKEN local Windows OCR (auto-tiled for large windows, zero image tokens!). Returns DIRECT physical screen (x,y) coordinates ready for Click(loc=[x,y]) with NO scaleX/scaleY math needed, plus a 5-minute observationId. Pass scroll_loc=[x,y] to scroll and search lists in ONE call. Optional region=[x,y,w,h] (window-relative or region_space='screen').")
     @json_errors
-    async def find_text(window_id: str, query: str = "", region: list[int] | None = None, scroll_loc: list[int] | None = None, direction: Literal["up", "down"] = "down", scroll_delta: int = 360, max_scrolls: int = 12, delay_ms: int = 220):
+    async def find_text(window_id: str, query: str = "", region: list[int] | None = None, region_space: Literal["window", "screen"] = "window", scroll_loc: list[int] | None = None, direction: Literal["up", "down"] = "down", scroll_delta: int = 360, max_scrolls: int = 12, delay_ms: int = 220):
         if not window_id or window_id.startswith("browser:"):
             raise ValueError("FindText requires a native window_id")
         await check_target(window_id)
         delta = abs(scroll_delta) if direction == "up" else -abs(scroll_delta)
-        return await session.find_text(window_id, query=query, region=parse_region(region), scroll_loc=scroll_loc, delta=delta, max_scrolls=max_scrolls, delay_ms=delay_ms)
+        return await session.find_text(window_id, query=query, region=parse_region(region), region_space=region_space, scroll_loc=scroll_loc, delta=delta, max_scrolls=max_scrolls, delay_ms=delay_ms)
 
-    @mcp.tool(name="Click", description="Background click/double-click/triple-click/long-press/hover (clicks=0) on left/right/middle/x1/x2 with optional virtual modifiers and humanized timing. Requires exact window_id and observation_id.")
+    @mcp.tool(name="Click", description="Background click/double-click/triple-click/long-press/hover (clicks=0) on left/right/middle/x1/x2 with optional virtual modifiers and humanized timing. Defaults to keep_observation=True so you can chain consecutive actions without re-screenshotting, and verify=True (~30ms zero-token localized+window pixel-diff check).")
     @json_errors
-    async def click(window_id: str, observation_id: str, loc: list[int] | None = None, label: int | None = None, button: Literal["left", "right", "middle", "x1", "x2"] = "left", clicks: Literal[0, 1, 2, 3] = 1, hold_ms: int = 0, modifiers: list[str] | None = None, humanize: bool = False, keep_observation: bool = False):
+    async def click(window_id: str, observation_id: str, loc: list[int] | None = None, label: int | None = None, button: Literal["left", "right", "middle", "x1", "x2"] = "left", clicks: Literal[0, 1, 2, 3] = 1, hold_ms: int = 0, modifiers: list[str] | None = None, humanize: bool = False, keep_observation: bool = True, verify: bool | None = None):
         if not 0 <= hold_ms <= 5000 or (clicks != 1 and hold_ms):
             raise ValueError("Invalid click count/hold duration")
         extra = {}
@@ -157,13 +157,15 @@ def create_server(runtime, node, version):
             extra["humanize"] = True
         if keep_observation:
             extra["keepObservation"] = True
+        if clicks != 0:
+            extra["verify"] = True if verify is None else verify
         if clicks == 0:
             return await session.action("move", window_id, observation_id, loc, label, **extra)
         return await session.action("click", window_id, observation_id, loc, label, button=button, clickCount=clicks, holdMs=hold_ms, **extra)
 
-    @mcp.tool(name="Move", description="Background hover or intra-window drag (sliders/CAPTCHAs/selection) for native windows and browser tabs. Explicit from_loc required for drag; set humanize=True for natural velocity, jitter and overshoot.")
+    @mcp.tool(name="Move", description="Background hover or intra-window drag (sliders/CAPTCHAs/selection) for native windows and browser tabs. Explicit from_loc required for drag; set humanize=True for natural velocity, jitter and overshoot; defaults to keep_observation=True for fast chaining.")
     @json_errors
-    async def move(window_id: str, observation_id: str, loc: list[int] | None = None, label: int | None = None, drag: bool = False, from_loc: list[int] | None = None, button: Literal["left", "right", "middle"] = "left", duration: float = 0.4, path: list[list[int]] | None = None, modifiers: list[str] | None = None, humanize: bool = False, keep_observation: bool = False):
+    async def move(window_id: str, observation_id: str, loc: list[int] | None = None, label: int | None = None, drag: bool = False, from_loc: list[int] | None = None, button: Literal["left", "right", "middle"] = "left", duration: float = 0.4, path: list[list[int]] | None = None, modifiers: list[str] | None = None, humanize: bool = False, keep_observation: bool = True, verify: bool = False):
         extra = {}
         if modifiers:
             extra["modifiers"] = modifiers
@@ -171,6 +173,8 @@ def create_server(runtime, node, version):
             extra["humanize"] = True
         if keep_observation:
             extra["keepObservation"] = True
+        if verify:
+            extra["verify"] = True
         if not drag:
             if from_loc is not None:
                 raise ValueError("from_loc requires drag=True")
@@ -189,9 +193,9 @@ def create_server(runtime, node, version):
             points.append({"x": resolved["x"], "y": resolved["y"]})
         return await session.action("drag", window_id, observation_id, from_loc, button=button, toX=destination["x"], toY=destination["y"], durationMs=round(duration * 1000), path=points, **extra)
 
-    @mcp.tool(name="Scroll", description="Background vertical or horizontal wheel for any protected native window or browser tab at loc/label. Supports virtual modifiers (e.g. ctrl+wheel zoom) and humanized ticks.")
+    @mcp.tool(name="Scroll", description="Background vertical or horizontal wheel for any protected native window or browser tab at loc/label. Defaults to keep_observation=True for continuous scrolling and verify=True (~30ms zero-token check returning screenChanged, localChanged, and warning if nothing scrolled).")
     @json_errors
-    async def scroll(window_id: str, observation_id: str, loc: list[int] | None = None, label: int | None = None, direction: Literal["up", "down", "left", "right"] = "down", wheel_times: int = 1, modifiers: list[str] | None = None, humanize: bool = False, keep_observation: bool = False):
+    async def scroll(window_id: str, observation_id: str, loc: list[int] | None = None, label: int | None = None, direction: Literal["up", "down", "left", "right"] = "down", wheel_times: int = 1, modifiers: list[str] | None = None, humanize: bool = False, keep_observation: bool = True, verify: bool | None = None):
         if not 1 <= wheel_times <= 100:
             raise ValueError("wheel_times must be 1-100")
         extra = {}
@@ -201,34 +205,35 @@ def create_server(runtime, node, version):
             extra["humanize"] = True
         if keep_observation:
             extra["keepObservation"] = True
+        extra["verify"] = True if verify is None else verify
         if direction in ("up", "down"):
             extra["delta"] = (120 if direction == "up" else -120) * wheel_times
         else:
             extra["deltaX"] = (120 if direction == "right" else -120) * wheel_times
         return await session.action("scroll", window_id, observation_id, loc, label, **extra)
 
-    @mcp.tool(name="Type", description="Type Unicode text (including Chinese/emoji) directly into a background native window (e.g. WeChat/Qt/Win32) or browser tab without activating it or using the clipboard. Optionally clicks loc/label first when observation_id is supplied.")
+    @mcp.tool(name="Type", description="Type Unicode text (including Chinese/emoji) directly into a background native window or browser tab without activating it. Defaults to verify=True (localized pixel diff + local OCR confirmation) and keep_observation=True when clicking loc/label first.")
     @json_errors
-    async def type_text(window_id: str, text: str, observation_id: str | None = None, loc: list[int] | None = None, label: int | None = None, newline: Literal["shift+enter", "enter", "char"] = "shift+enter", interval_ms: int = 0, humanize: bool = False, clear: bool = False, press_enter: bool = False, keep_observation: bool = False):
+    async def type_text(window_id: str, text: str, observation_id: str | None = None, loc: list[int] | None = None, label: int | None = None, newline: Literal["shift+enter", "enter", "char"] = "shift+enter", interval_ms: int = 0, humanize: bool = False, clear: bool = False, press_enter: bool = False, keep_observation: bool = True, verify: bool = True):
         await check_target(window_id)
         if loc is not None or label is not None:
             if not observation_id:
                 raise ValueError("observation_id is required when clicking loc/label before typing")
-            await session.action("click", window_id, observation_id, loc, label, keepObservation=keep_observation)
+            await session.action("click", window_id, observation_id, loc, label, keepObservation=keep_observation, verify=False)
         if clear:
-            await client.call("key", windowId=window_id, keys=["ctrl+a", "Backspace"])
-        result = await client.call("type", windowId=window_id, text=text, newline=newline, intervalMs=interval_ms, humanize=humanize)
+            await client.call("key", windowId=window_id, keys=["ctrl+a", "Backspace"], verify=False)
+        result = await client.call("type", windowId=window_id, text=text, newline=newline, intervalMs=interval_ms, humanize=humanize, verify=verify)
         if press_enter:
-            await client.call("key", windowId=window_id, key="Enter", humanize=humanize)
+            await client.call("key", windowId=window_id, key="Enter", humanize=humanize, verify=False)
         return result
 
-    @mcp.tool(name="Shortcut", description="Send a key or shortcut combo (e.g. Enter, ctrl+a, ctrl+Enter, Backspace, Tab) directly to an explicit background window_id using virtual modifiers without affecting the user's foreground window.")
+    @mcp.tool(name="Shortcut", description="Send a key or shortcut combo (e.g. Enter, ctrl+a, ctrl+plus, ctrl+Enter, Backspace, Tab) directly to an explicit background window_id using virtual modifiers. Defaults to verify=True (localized+window pixel-diff check returning localChanged, screenChanged, and warning if nothing changed near focus).")
     @json_errors
-    async def shortcut(window_id: str, shortcut: str | None = None, keys: list[str] | None = None, repeat: int = 1, interval_ms: int = 0, humanize: bool = False):
+    async def shortcut(window_id: str, shortcut: str | None = None, keys: list[str] | None = None, repeat: int = 1, interval_ms: int = 0, humanize: bool = False, verify: bool = True):
         await check_target(window_id)
         if not shortcut and not keys:
             raise ValueError("Provide shortcut or keys")
-        payload = {"windowId": window_id, "repeat": repeat, "intervalMs": interval_ms, "humanize": humanize}
+        payload = {"windowId": window_id, "repeat": repeat, "intervalMs": interval_ms, "humanize": humanize, "verify": verify}
         if keys:
             payload["keys"] = keys
         else:
@@ -244,7 +249,7 @@ def create_server(runtime, node, version):
         results = []
         for idx, item in enumerate(items):
             keep = idx + 1 < len(items)
-            extra = {"keepObservation": keep, "humanize": humanize}
+            extra = {"keepObservation": keep, "humanize": humanize, "verify": False}
             if idx > 0:
                 extra["modifiers"] = ["ctrl"]
             if locs is not None:
@@ -263,23 +268,119 @@ def create_server(runtime, node, version):
             if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
                 raise ValueError("Each edit entry requires text and loc or label")
             keep = idx + 1 < len(edits)
-            await session.action("click", window_id, observation_id, loc=entry.get("loc"), label=entry.get("label"), keepObservation=keep, humanize=humanize)
+            await session.action("click", window_id, observation_id, loc=entry.get("loc"), label=entry.get("label"), keepObservation=keep, humanize=humanize, verify=False)
             if entry.get("clear"):
-                await client.call("key", windowId=window_id, keys=["ctrl+a", "Backspace"])
+                await client.call("key", windowId=window_id, keys=["ctrl+a", "Backspace"], verify=False)
             res = await client.call("type", windowId=window_id, text=entry["text"], humanize=humanize)
             if entry.get("press_enter"):
-                await client.call("key", windowId=window_id, key="Enter", humanize=humanize)
+                await client.call("key", windowId=window_id, key="Enter", humanize=humanize, verify=False)
             results.append(res)
         return {"edited": len(results), "results": results}
 
-    @mcp.tool(name="App", description="Discover running apps and native/browser windows. mode=list returns windows; mode=find requires query. For an existing hidden/minimized application, mode=show with its exact window_id discovers and invokes a verified registered tray activation entry under protection. The mechanism uses window/process relationships and observed notification registration, independent of application name. Missing or ambiguous restore capability returns an explicit error. Take a fresh Screenshot after show and verify window state.")
+    @mcp.tool(name="Batch", description="FAST Codex-style multi-step background action chain in ONE tool call (zero extra LLM turns or intermediate screenshots!). Executes 1-30 steps on window_id back-to-back: each step is {action: 'click'|'double_click'|'right_click'|'move'|'drag'|'scroll'|'type'|'key'|'wait', loc?: [x,y], from_loc?: [x,y], label?: int, text?: str, key?: str, keys?: list[str], direction?: 'up'|'down'|'left'|'right', wheel_times?: int, duration?: float, path?: list[list[int]], modifiers?: list[str], humanize?: bool, clear?: bool, press_enter?: bool, ms?: int}. Set screenshot_after=True to receive ONE final verification screenshot + fresh observationId at the end!")
     @json_errors
-    async def app(mode: Literal["list", "find", "show"] = "list", query: str | None = None, window_id: str | None = None):
+    async def batch(window_id: str, observation_id: str, steps: list[dict], screenshot_after: bool = False, max_dimension: int = 1280, format: Literal["png", "jpeg"] = "jpeg", humanize: bool = False):
+        if not steps or len(steps) > 30:
+            raise ValueError("Provide 1-30 steps")
+        await check_target(window_id)
+        results = []
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict) or not isinstance(step.get("action"), str):
+                raise ValueError(f"Step {idx} must be an object with an 'action' field")
+            act = step["action"].strip().lower()
+            h = bool(step.get("humanize", humanize))
+            mods = step.get("modifiers")
+            extra = {"keepObservation": True, "verify": False}
+            if h:
+                extra["humanize"] = True
+            if mods:
+                extra["modifiers"] = mods
+            if act in ("click", "double_click", "right_click"):
+                btn = step.get("button", "right" if act == "right_click" else "left")
+                cnt = step.get("clicks", 2 if act == "double_click" else 1)
+                hold = int(step.get("hold_ms", 0))
+                res = await session.action("click", window_id, observation_id, loc=step.get("loc"), label=step.get("label"), button=btn, clickCount=cnt, holdMs=hold, **extra)
+            elif act == "move":
+                pts = [{"x": session.resolve(window_id, observation_id, pt)["x"], "y": session.resolve(window_id, observation_id, pt)["y"]} for pt in (step.get("path") or [])]
+                if pts:
+                    extra["path"] = pts
+                dur = float(step.get("duration", 0))
+                if dur and (pts or h):
+                    extra["durationMs"] = round(dur * 1000)
+                res = await session.action("move", window_id, observation_id, loc=step.get("loc"), label=step.get("label"), **extra)
+            elif act == "drag":
+                from_loc = step.get("from_loc")
+                dur = float(step.get("duration", 0.4))
+                path = step.get("path") or []
+                if from_loc is None or not 0.05 <= dur <= 10 or len(path) > 128:
+                    raise ValueError(f"Step {idx} drag requires from_loc, 0.05-10s duration, and <=128 path points")
+                dest = session.resolve(window_id, observation_id, step.get("loc"), step.get("label"))
+                pts = [{"x": session.resolve(window_id, observation_id, pt)["x"], "y": session.resolve(window_id, observation_id, pt)["y"]} for pt in path]
+                res = await session.action("drag", window_id, observation_id, loc=from_loc, button=step.get("button", "left"), toX=dest["x"], toY=dest["y"], durationMs=round(dur * 1000), path=pts, **extra)
+            elif act == "scroll":
+                direction = step.get("direction", "down")
+                times = int(step.get("wheel_times", 1))
+                if direction not in ("up", "down", "left", "right") or not 1 <= times <= 100:
+                    raise ValueError(f"Step {idx} scroll requires direction in up/down/left/right and wheel_times 1-100")
+                if direction in ("up", "down"):
+                    extra["delta"] = (120 if direction == "up" else -120) * times
+                else:
+                    extra["deltaX"] = (120 if direction == "right" else -120) * times
+                res = await session.action("scroll", window_id, observation_id, loc=step.get("loc"), label=step.get("label"), **extra)
+            elif act == "type":
+                text = step.get("text")
+                if not isinstance(text, str) or not text:
+                    raise ValueError(f"Step {idx} type requires non-empty text")
+                if step.get("loc") is not None or step.get("label") is not None:
+                    await session.action("click", window_id, observation_id, loc=step.get("loc"), label=step.get("label"), keepObservation=True, verify=False, humanize=h)
+                if step.get("clear"):
+                    await client.call("key", windowId=window_id, keys=["ctrl+a", "Backspace"], verify=False)
+                is_last = idx + 1 == len(steps) and not screenshot_after
+                res = await client.call("type", windowId=window_id, text=text, newline=step.get("newline", "shift+enter"), intervalMs=int(step.get("interval_ms", 0)), humanize=h, verify=bool(step.get("verify", is_last)))
+                if step.get("press_enter"):
+                    await client.call("key", windowId=window_id, key="Enter", humanize=h, verify=False)
+            elif act in ("key", "shortcut"):
+                payload = {"windowId": window_id, "repeat": int(step.get("repeat", 1)), "intervalMs": int(step.get("interval_ms", 0)), "humanize": h, "verify": bool(step.get("verify", False))}
+                if step.get("keys"):
+                    payload["keys"] = step["keys"]
+                else:
+                    k = step.get("key") or step.get("shortcut")
+                    if not k:
+                        raise ValueError(f"Step {idx} key requires 'key', 'shortcut', or 'keys'")
+                    payload["key"] = k
+                res = await client.call("key", **payload)
+            elif act == "wait":
+                ms = int(step.get("ms", round(float(step.get("duration", 0.2)) * 1000)))
+                if not 0 <= ms <= 5000:
+                    raise ValueError(f"Step {idx} wait ms must be 0-5000")
+                await asyncio.sleep(ms / 1000.0)
+                res = {"waitedMs": ms}
+            else:
+                raise ValueError(f"Step {idx} unknown action: {act}")
+            results.append({"step": idx, "action": act, "result": res})
+        summary = {"completed": len(results), "windowId": window_id, "observationId": observation_id, "steps": results}
+        if screenshot_after:
+            if results and results[-1]["action"] != "wait":
+                await asyncio.sleep(0.12)
+            shot = await session.snapshot(window_id, False, max_dimension=max_dimension, image_format=format)
+            summary["observationId"] = shot.get("observationId", observation_id)
+            summary["screenshot"] = shot.get("screenshot")
+            return image_result(summary)
+        return summary
+
+    @mcp.tool(name="App", description="Discover, restore, or background-launch apps and native/browser windows WITHOUT stealing user foreground. ALWAYS use this instead of shell/PowerShell/Start-Process for opening WeChat/微信, Chrome, Edge, or any desktop app! mode=list returns windows; mode=find requires query; mode=show restores a hidden/tray/minimized window in the background; mode=launch opens an app (e.g. target='微信' auto-restores existing tray/minimized WeChat in background; target='chrome', url='https://...' launches Chrome in background). Take a fresh Screenshot/FindText after show or launch.")
+    @json_errors
+    async def app(mode: Literal["list", "find", "show", "launch"] = "list", query: str | None = None, window_id: str | None = None, target: str | None = None, url: str | None = None, args: str | None = None):
         if mode == "show":
             if not window_id or window_id.startswith("browser:"):
                 raise ValueError("An exact native window_id is required")
             await check_target(window_id)
             return await client.call("show_window",windowId=window_id)
+        if mode == "launch":
+            resolved = (target or query or "").strip()
+            if not resolved:
+                raise ValueError("target is required for mode=launch (e.g. target='chrome', url='https://...')")
+            return await client.call("launch_app", target=resolved, url=url or "", args=args or "")
         if mode == "find":
             if not query:
                 raise ValueError("query is required")

@@ -7,6 +7,7 @@ namespace AgentPointer {
 internal static class Program {
     [STAThread] private static int Main(string[] args){
 #if CLI
+        Console.InputEncoding=new System.Text.UTF8Encoding(false);
         Console.OutputEncoding=new System.Text.UTF8Encoding(false);
 #endif
         Native.DpiAware();

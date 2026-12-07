@@ -141,11 +141,16 @@ internal sealed class ActivationGuard : IDisposable {
 
     internal object Receipt() {
         long value = Send("Stats");
+        long act = value & 255, foc = (value >> 8) & 255, pos = (value >> 16) & 255;
         return new {
-            activationBlocks=value & 255,
-            focusBlocks=(value >> 8) & 255,
-            positionBlocks=(value >> 16) & 255,
-            virtualPointerQueries=Send("PointerStats")
+            protectedForeground=true,
+            activationBlocks=act,
+            focusBlocks=foc,
+            positionBlocks=pos,
+            virtualPointerQueries=Send("PointerStats"),
+            meaning=(act + foc + pos) > 0
+                ? "Non-zero block counts are GOOD: the guard intercepted target attempts to steal foreground/z-order, keeping the user undisturbed. Input was NOT blocked."
+                : "Target did not attempt to steal foreground/z-order during this action."
         };
     }
 
@@ -193,6 +198,20 @@ internal sealed class ActivationGuard : IDisposable {
         try { Send("SetVirtualFocus", focusWindow, 200); } catch(Fault) { }
     }
 
+    /// <summary>Asks the protected window (from inside its own process, which holds foreground permission if it stole focus)
+    /// to drop to HWND_BOTTOM and yield OS foreground cleanly back to the user's original window.</summary>
+    internal bool YieldForeground(IntPtr restoreWindow) {
+        if(!armed) return false;
+        try { return Send("YieldForeground", restoreWindow, 250) == 1; } catch(Fault) { return false; }
+    }
+
+    /// <summary>Nudges Chromium/Electron/WeChatAppEx NativeWindowOcclusionTrackerWin to recalculate occlusion
+    /// while virtual EnumWindows hides foreign covering windows, waking paused background web rendering.</summary>
+    internal bool WakeOcclusion() {
+        if(!armed) return false;
+        try { return Send("WakeOcclusion", IntPtr.Zero, 250) == 1; } catch(Fault) { return false; }
+    }
+
     /// <summary>Posts a FIFO sync marker into the target thread's queue and waits until every earlier PostMessage has been processed.</summary>
     internal bool WaitQueueDrain(int maxMilliseconds = 1500) {
         if(!armed || !Native.IsWindow(window)) return false;
@@ -230,7 +249,7 @@ internal sealed class ActivationGuard : IDisposable {
         }
     }
 
-    internal static List<ActivationGuard> ProtectRelatedWindows(IntPtr mainWindow) {
+    internal static List<ActivationGuard> ProtectRelatedWindows(IntPtr mainWindow, HashSet<uint> alreadyGuardedThreads=null) {
         uint pid;
         uint mainThread = Native.GetWindowThreadProcessId(mainWindow, out pid);
         string windowClass = Native.Class(mainWindow);
@@ -239,31 +258,49 @@ internal sealed class ActivationGuard : IDisposable {
         var parents = ReadProcessParents();
         if(parents == null)
             throw new Fault("guard_unavailable", "Cannot verify application process ancestry.");
-        var family = new HashSet<uint> { pid };
+        // Walk UP to the root process of the same app family (e.g. WeChatAppEx -> Weixin, Code -> Code, QQ -> QQ)
+        // so sibling/parent processes that may open sub-windows are also pre-protected!
+        uint rootPid = pid;
+        string rootName = null;
+        try { using(var p = Process.GetProcessById((int)pid)) rootName = p.ProcessName; } catch(Exception) { }
+        for(int hop = 0; hop < 4; hop++) {
+            uint ppid;
+            if(!parents.TryGetValue(rootPid, out ppid) || ppid == 0 || ppid == rootPid) break;
+            string pname = null;
+            try { using(var p = Process.GetProcessById((int)ppid)) pname = p.ProcessName; } catch(Exception) { }
+            if(string.IsNullOrEmpty(pname)) break;
+            bool sameFamily = (!string.IsNullOrEmpty(rootName) && pname.Equals(rootName, StringComparison.OrdinalIgnoreCase))
+                || (DesktopInventory.Quarantined(rootName ?? "") && DesktopInventory.Quarantined(pname));
+            if(!sameFamily) break;
+            rootPid = ppid; rootName = pname;
+        }
+        var family = new HashSet<uint> { rootPid, pid };
         bool changed;
         do {
             changed = false;
             foreach(var entry in parents)
-                if(family.Contains(entry.Value) && family.Add(entry.Key)) changed = true;
+                if(entry.Key != entry.Value && family.Contains(entry.Value) && family.Add(entry.Key)) changed = true;
         } while(changed);
 
         var windows = new Dictionary<uint,IntPtr>();
         Native.EnumWindows(delegate(IntPtr candidate, IntPtr unused) {
             uint owner;
             uint thread = Native.GetWindowThreadProcessId(candidate, out owner);
+            if(thread == mainThread || !family.Contains(owner) || windows.ContainsKey(thread)) return true;
+            if(alreadyGuardedThreads != null && alreadyGuardedThreads.Contains(thread)) return true;
             Native.Rect bounds;
-            // Include child-process UI threads (e.g. WeChatAppEx) so newly spawned popups are caught by early_create.
-            bool hasSurface = Native.IsWindowVisible(candidate) || (Native.GetWindowRect(candidate, out bounds) && bounds.Width >= 20 && bounds.Height >= 20);
-            if(hasSurface && family.Contains(owner) && thread != mainThread && !windows.ContainsKey(thread))
-                windows.Add(thread, candidate);
+            // For child processes (e.g. pre-warmed WeChatAppEx with a 0x0 hidden host window), protect their UI thread too
+            // so newly shown child browser windows never flash for even 1 frame above the user's foreground window!
+            bool hasSurface = owner != pid || Native.IsWindowVisible(candidate) || (Native.GetWindowRect(candidate, out bounds) && bounds.Width >= 20 && bounds.Height >= 20);
+            if(hasSurface) windows.Add(thread, candidate);
             return true;
         }, IntPtr.Zero);
         var result = new List<ActivationGuard>();
         int limit = 0;
         foreach(var candidate in windows.Values) {
             if(++limit > 32) break;
-            // Use a short 150ms handshake for companion threads so unresponsive helper threads never stall the action.
-            try { var guard = new ActivationGuard(candidate, true, 150); guard.Renew(); result.Add(guard); }
+            // Use a short 120ms handshake for companion threads so unresponsive helper threads never stall the action.
+            try { var guard = new ActivationGuard(candidate, true, 120); guard.Renew(); result.Add(guard); }
             catch(Fault) { CompanionFailures++; }
         }
         return result;

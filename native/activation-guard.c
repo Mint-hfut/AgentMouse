@@ -28,15 +28,57 @@ static __thread HANDLE mapping;
 static __thread CONTROL *control;
 static HMODULE retained_module;
 static __thread UINT_PTR timer_id;
-static __thread UINT activation_blocks,focus_blocks,position_blocks;
+static __thread BOOL thread_global_counted;
+static volatile LONG activation_blocks,focus_blocks,position_blocks;
+static volatile LONG global_guard_active;
+static volatile LONG global_guard_protect;
+static volatile LONGLONG global_guard_expires;
+static PVOID volatile global_guard_target;
 static __thread HWND virtual_focus;
+static __thread HWND virtual_capture;
 static __thread LONG last_sync_seq;
 static HWND (WINAPI *system_foreground)(void);
 static HWND (WINAPI *system_active)(void);
 static HWND (WINAPI *system_focus)(void);
+static HWND (WINAPI *system_get_window)(HWND,UINT);
 static void release_tracked_hover(void);
 static BOOL session_alive(void) {
     return GetCurrentThreadId()==owner_thread && target && control && control->enabled && GetTickCount64()<control->expires;
+}
+static BOOL in_process_scope(void) {
+    if(session_alive())return control->scope!=0;
+    if(InterlockedCompareExchange(&global_guard_active,0,0)!=0){
+        ULONGLONG exp=(ULONGLONG)InterlockedCompareExchange64(&global_guard_expires,0,0);
+        return GetTickCount64()<exp;
+    }
+    return FALSE;
+}
+/* Keeps background Z-order/activation protection active across ALL threads in the process (e.g. Qt/Chrome IPC or tray worker threads
+   calling SwitchToThisWindow/SetForegroundWindow/ShowWindowAsync/SetWindowPlacement), immediately yielding if the user brings this app to foreground. */
+static BOOL zorder_guard(void) {
+    BOOL alive=FALSE,prot=FALSE;
+    HWND tgt=target;
+    if(session_alive()){
+        alive=TRUE;
+        prot=control->protect!=0;
+        if(control->scope){
+            InterlockedExchange64(&global_guard_expires,(LONGLONG)control->expires);
+            InterlockedExchange(&global_guard_protect,control->protect);
+        }
+    }else if(InterlockedCompareExchange(&global_guard_active,0,0)!=0){
+        ULONGLONG exp=(ULONGLONG)InterlockedCompareExchange64(&global_guard_expires,0,0);
+        if(GetTickCount64()<exp){
+            alive=TRUE;
+            prot=InterlockedCompareExchange(&global_guard_protect,0,0)!=0;
+            tgt=(HWND)InterlockedCompareExchangePointer(&global_guard_target,NULL,NULL);
+        }
+    }
+    if(!alive)return FALSE;
+    HWND fg=system_foreground?system_foreground():GetForegroundWindow();
+    if(!fg)return prot;
+    DWORD fpid=0;GetWindowThreadProcessId(fg,&fpid);
+    if((tgt&&fg==tgt) || (in_process_scope()&&fpid==GetCurrentProcessId()))return FALSE;
+    return TRUE;
 }
 static BOOL active(void) {
     if(!session_alive() || !control->protect)return FALSE;
@@ -62,7 +104,16 @@ static LRESULT CALLBACK subclass(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 static void disarm(void) {
     HWND old=target;
     release_tracked_hover();
-    target=NULL;virtual_focus=NULL;last_sync_seq=0;
+    if(thread_global_counted){
+        thread_global_counted=FALSE;
+        if(InterlockedDecrement(&global_guard_active)<=0){
+            InterlockedExchange(&global_guard_active,0);
+            InterlockedExchange(&global_guard_protect,0);
+            InterlockedExchange64(&global_guard_expires,0);
+            InterlockedExchangePointer(&global_guard_target,NULL);
+        }
+    }
+    target=NULL;virtual_focus=NULL;virtual_capture=NULL;last_sync_seq=0;
     if(timer_id){KillTimer(old,timer_id);timer_id=0;}
     if(old)RemoveWindowSubclass(old,subclass,0x414d4752);
     if(control){UnmapViewOfFile(control);control=NULL;}
@@ -72,17 +123,47 @@ static LRESULT CALLBACK subclass(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id
     (void)id;(void)data;
     BOOL matches=control&&control->nonce==(ULONGLONG)wp;
     if(msg==message(L"Ready"))return matches&&session_alive();
-    if(msg==message(L"Stats"))return matches?(activation_blocks | (focus_blocks<<8) | (position_blocks<<16)):0;
+    if(msg==message(L"Stats"))return matches?((InterlockedCompareExchange(&activation_blocks,0,0)&255) | ((InterlockedCompareExchange(&focus_blocks,0,0)&255)<<8) | ((InterlockedCompareExchange(&position_blocks,0,0)&255)<<16)):0;
     if(msg==message(L"PointerStats"))return matches?pointer_reads:0;
     if(msg==message(L"Sync")&&matches){last_sync_seq=(LONG)lp;return 1;}
     if(msg==message(L"SyncSeq"))return matches?last_sync_seq:0;
     if(msg==message(L"SetVirtualFocus")&&matches){virtual_focus=(HWND)lp;return 1;}
-    if((msg==message(L"End")&&matches) || msg==WM_NCDESTROY || (msg==WM_TIMER && wp==timer_id && !session_alive())){
+    if(msg==message(L"YieldForeground")&&matches){
+        HWND restore=(HWND)lp;
+        strip_topmost_if_needed(w);
+        original_position(w,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        if(restore && IsWindow(restore) && restore!=w)original_foreground(restore);
+        return 1;
+    }
+    if(msg==message(L"WakeOcclusion")&&matches){
+        original_position(w,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE,w,OBJID_WINDOW,CHILDID_SELF);
+        NotifyWinEvent(EVENT_OBJECT_SHOW,w,OBJID_WINDOW,CHILDID_SELF);
+        RedrawWindow(w,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
+        return 1;
+    }
+    if(msg==WM_TIMER && wp==timer_id){
+        if(!session_alive()){disarm();return DefSubclassProc(w,msg,wp,lp);}
+        if(control->scope){
+            InterlockedExchange64(&global_guard_expires,(LONGLONG)control->expires);
+            InterlockedExchange(&global_guard_protect,control->protect);
+        }
+        return DefSubclassProc(w,msg,wp,lp);
+    }
+    if((msg==message(L"End")&&matches) || msg==WM_NCDESTROY){
         disarm();return DefSubclassProc(w,msg,wp,lp);
     }
-    if(msg==WM_WINDOWPOSCHANGING && active()){
+    if(msg==WM_MOUSEACTIVATE && zorder_guard()){
+        InterlockedIncrement(&activation_blocks);
+        return MA_NOACTIVATE;
+    }
+    if(msg==WM_SYSCOMMAND && zorder_guard()){
+        UINT cmd=(UINT)(wp&0xFFF0);
+        if(cmd==SC_RESTORE || cmd==SC_MAXIMIZE){InterlockedIncrement(&activation_blocks);return 0;}
+    }
+    if(msg==WM_WINDOWPOSCHANGING && zorder_guard()){
         WINDOWPOS *p=(WINDOWPOS*)lp;
-        if(!(p->flags&SWP_NOZORDER))position_blocks++;
+        if(!(p->flags&SWP_NOZORDER))InterlockedIncrement(&position_blocks);
         p->flags|=SWP_NOACTIVATE|SWP_NOZORDER;
     }
     return DefSubclassProc(w,msg,wp,lp);
@@ -108,8 +189,15 @@ __declspec(dllexport) LRESULT CALLBACK GuardMessages(int code,WPARAM wp,LPARAM l
                 SetPropW(event->hwnd,L"AgentMouse.Guard.Error.v5",(HANDLE)(UINT_PTR)pointer_hook_error);
                 disarm();return CallNextHookEx(NULL,code,wp,lp);
             }
-            target=event->hwnd;owner_thread=thread;activation_blocks=focus_blocks=position_blocks=0;
-            virtual_focus=NULL;last_sync_seq=0;
+            target=event->hwnd;owner_thread=thread;
+            InterlockedExchange(&activation_blocks,0);InterlockedExchange(&focus_blocks,0);InterlockedExchange(&position_blocks,0);
+            if(control->scope){
+                InterlockedExchange64(&global_guard_expires,(LONGLONG)control->expires);
+                InterlockedExchange(&global_guard_protect,control->protect);
+                InterlockedExchangePointer(&global_guard_target,(PVOID)event->hwnd);
+                if(!thread_global_counted){thread_global_counted=TRUE;InterlockedIncrement(&global_guard_active);}
+            }
+            virtual_focus=NULL;virtual_capture=NULL;last_sync_seq=0;
             pointer_cached=pointer_shape_assigned=FALSE;pointer_reads=0;pointer_sequence=0;
             timer_id=SetTimer(target,0,50,NULL);if(!timer_id)disarm();
         }
