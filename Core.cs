@@ -90,6 +90,7 @@ internal sealed class InputTracker {
     private long lastSwitchInput;
     private int sequence;
     private readonly object pointerLock=new object();
+    private readonly Dictionary<ushort,long> pressedKeys=new Dictionary<ushort,long>();
     private bool hasPointer;
     private Native.Point previousPointer;
     internal long Last {get{return Interlocked.Read(ref last);}}
@@ -120,15 +121,32 @@ internal sealed class InputTracker {
                 if((btnFlags&0x0155)!=0)Interlocked.Exchange(ref lastSwitchInput,Now);
             } else if(h.type==1&&size>=header+16){
                 Mark();
+                ushort flags=(ushort)Marshal.ReadInt16(IntPtr.Add(data,(int)header+2));
                 ushort vkey=(ushort)Marshal.ReadInt16(IntPtr.Add(data,(int)header+6));
+                bool isUp=(flags&1)!=0;
+                if(StandardKey(vkey)){
+                    lock(pressedKeys){
+                        if(isUp)pressedKeys.Remove(vkey);
+                        else pressedKeys[vkey]=Now;
+                    }
+                }
                 // Physical Alt, Win, or Tab press can intentionally switch foreground windows (Alt+Tab / Win+Tab).
-                if(vkey==0x12||vkey==0x5B||vkey==0x5C||vkey==0x09)Interlocked.Exchange(ref lastSwitchInput,Now);
+                if(!isUp&&(vkey==0x12||vkey==0x5B||vkey==0x5C||vkey==0x09))Interlocked.Exchange(ref lastSwitchInput,Now);
             }
         }finally{Marshal.FreeHGlobal(data);}
     }
     internal static bool AnyMouseButtonDown(){
         foreach(int b in PhysicalButtons)if((Native.GetAsyncKeyState(b)&0x8000)!=0)return true;
         return false;
+    }
+    private bool AnyKeyboardKeyDown(){
+        lock(pressedKeys){
+            if(pressedKeys.Count==0)return false;
+            List<ushort> stale=null;
+            foreach(var kv in pressedKeys)if(Milliseconds(kv.Value)>8000){if(stale==null)stale=new List<ushort>();stale.Add(kv.Key);}
+            if(stale!=null)foreach(var k in stale)pressedKeys.Remove(k);
+            return pressedKeys.Count>0;
+        }
     }
     private static bool StandardKey(int key){
         return (key>=0x08&&key<=0x09)||key==0x0D||(key>=0x10&&key<=0x12)||key==0x1B||(key>=0x20&&key<=0x2E)||(key>=0x30&&key<=0x5D)||(key>=0x60&&key<=0x87)||(key>=0xA0&&key<=0xA5)||(key>=0xBA&&key<=0xDF);
@@ -137,9 +155,9 @@ internal sealed class InputTracker {
         Native.Point p;if(Native.GetCursorPos(out p))TrackPointer(p);
         if(Last!=0&&Milliseconds(Last)<650)return true;
         if(AnyMouseButtonDown())return true;
-        // Check standard keyboard VKs only; unassigned/OEM virtual keys can stay latched on some drivers.
-        for(int key=0x08;key<=0xDF;key++)if(StandardKey(key)&&(Native.GetAsyncKeyState(key)&0x8000)!=0)return true;
-        return false;
+        // Track held keys from RawInput instead of calling GetAsyncKeyState(0x08..0xDF),
+        // which would globally consume Windows' bit-0 key-press latch for Esc/Ctrl in other apps.
+        return AnyKeyboardKeyDown();
     }
 }
 internal sealed class TouchBackend {
@@ -252,11 +270,28 @@ internal sealed class GuardSession : IDisposable {
             foreach(var c in added){Companions.Add(c);GuardedCompanionThreads.Add(c.Thread);}
         }catch(Fault){}
     }
-    public void Dispose(){foreach(var c in Companions)c.Dispose();Companions.Clear();GuardedCompanionThreads.Clear();if(Main!=null)Main.Dispose();Main=null;FocusActivated=false;LastVirtualFocus=IntPtr.Zero;}
+    internal void ReleaseVirtualFocus(){
+        if(Target==IntPtr.Zero||!Native.IsWindow(Target))return;
+        if(Native.GetForegroundWindow()==Target){FocusActivated=false;LastVirtualFocus=IntPtr.Zero;return;}
+        UIntPtr unused;
+        if(LastVirtualFocus!=IntPtr.Zero&&Native.IsWindow(LastVirtualFocus)){
+            Native.SendMessageTimeout(LastVirtualFocus,Native.KILLFOCUS,UIntPtr.Zero,IntPtr.Zero,2,150,out unused);
+        }
+        if(FocusActivated){
+            Native.SendMessageTimeout(Target,Native.ACTIVATE,UIntPtr.Zero,IntPtr.Zero,2,150,out unused);
+        }
+        if(Main!=null)Main.SetVirtualFocus(IntPtr.Zero);
+        FocusActivated=false;LastVirtualFocus=IntPtr.Zero;
+    }
+    public void Dispose(){
+        try{ReleaseVirtualFocus();}catch(Exception){}
+        foreach(var c in Companions)c.Dispose();Companions.Clear();GuardedCompanionThreads.Clear();
+        if(Main!=null)Main.Dispose();Main=null;FocusActivated=false;LastVirtualFocus=IntPtr.Zero;
+    }
 }
 internal sealed class KeyStroke { internal uint Vk; internal int Modifiers; internal char Char; }
 internal sealed class Engine {
-    internal const string Version="0.8.2";
+    internal const string Version="0.8.3";
     internal const int GuardIdleMilliseconds=20000;
     internal const int ObservationValidMs=1800000;
     internal const int MaxObservationUses=1000;
@@ -842,6 +877,15 @@ internal sealed class Engine {
         internal HashSet<uint> Family;internal GuardSession Session;internal long LastFull;internal bool Pending;
         internal string SuppressedPopup;
     }
+    /// <summary>Clears any accidental TopMost bit and tucks target behind foreground without activating anything.</summary>
+    private static bool TuckBelow(IntPtr target,IntPtr foreground){
+        if(target==IntPtr.Zero||!Native.IsWindow(target))return true;
+        if((Native.GetWindowLongPtr(target,-20).ToInt64()&0x8L)!=0)Native.SetWindowPos(target,new IntPtr(-2),0,0,0,0,0x0013);
+        Native.SetWindowPos(target,new IntPtr(1),0,0,0,0,0x0013);
+        if(foreground!=IntPtr.Zero&&Native.IsWindow(foreground)&&Above(target,foreground))
+            Native.SetWindowPos(target,foreground,0,0,0,0,0x0013);
+        return foreground==IntPtr.Zero||!Native.IsWindow(foreground)||!Above(target,foreground);
+    }
     /// <summary>Tucks a rogue foreground window back to HWND_BOTTOM and yields OS foreground back to restoreWindow
     /// from inside the rogue process itself (which holds foreground transfer permission).</summary>
     private static bool RecoverForeground(IntPtr rogue,IntPtr restoreWindow,GuardSession session){
@@ -853,8 +897,7 @@ internal sealed class Engine {
         if(!yielded&&ActivationGuard.Available){
             try{using(var g=new ActivationGuard(rogue,true,250))yielded=g.YieldForeground(restoreWindow);}catch(Fault){}
         }
-        if((Native.GetWindowLongPtr(rogue,-20).ToInt64()&0x8L)!=0)Native.SetWindowPos(rogue,new IntPtr(-2),0,0,0,0,0x0013);
-        Native.SetWindowPos(rogue,new IntPtr(1),0,0,0,0,0x0013);
+        TuckBelow(rogue,restoreWindow);
         if(restoreWindow!=IntPtr.Zero&&Native.IsWindow(restoreWindow)&&Native.GetForegroundWindow()!=restoreWindow)Native.SetForegroundWindow(restoreWindow);
         Thread.Sleep(20);
         return Native.GetForegroundWindow()==restoreWindow;
@@ -872,20 +915,32 @@ internal sealed class Engine {
     private void CheckGesture(GestureState st,bool forceFull,string stage="gesture"){
         Gate(st.Generation);
         if(Human.Sequence!=st.HumanSequence&&InputConflicts(st.Target))throw new Fault("interrupted","检测到目标窗口中的用户输入，后台操作已取消并释放按键。");
+        IntPtr curFg=Native.GetForegroundWindow();
+        if(curFg!=IntPtr.Zero&&curFg!=st.Foreground&&st.Family!=null){
+            uint curPid=0;Native.GetWindowThreadProcessId(curFg,out curPid);
+            if(!st.Family.Contains(curPid)&&Human.Sequence!=st.HumanSequence){
+                // User deliberately switched to another unrelated foreground window; track it as the new baseline.
+                st.Foreground=curFg;
+                st.WasBehind=Above(curFg,st.Target.Handle);
+            }
+        }
         bool full=forceFull||InputTracker.Milliseconds(st.LastFull)>=100;
         if((full||Native.GetForegroundWindow()!=st.Foreground)&&Interfered(st)){
             IntPtr fgNow=Native.GetForegroundWindow();uint fgPid=0;if(fgNow!=IntPtr.Zero)Native.GetWindowThreadProcessId(fgNow,out fgPid);
-            bool userIdle=Human.Sequence==st.HumanSequence&&(st.LastInputBefore==0||Native.LastInputTick()==st.LastInputBefore);
-            if(userIdle){
+            bool userSwitched=Human.LastSwitchInput!=0&&InputTracker.Milliseconds(Human.LastSwitchInput)<400;
+            if(fgNow==st.Foreground&&st.WasBehind&&Above(st.Target.Handle,st.Foreground)){
+                // Foreground did not change; user never switched to target. Always tuck target back even if user is moving mouse elsewhere.
+                if(TuckBelow(st.Target.Handle,st.Foreground)&&Native.GetForegroundWindow()==st.Foreground)return;
+            }
+            if(!userSwitched){
                 if(fgNow!=IntPtr.Zero&&fgNow!=st.Foreground){
                     if(RecoverForeground(fgNow,st.Foreground,st.Session)){
                         if(fgNow!=st.Target.Handle)st.SuppressedPopup=fgNow.ToInt64().ToString();
-                        if(!st.WasBehind||!Above(st.Target.Handle,st.Foreground))return;
+                        if(!st.WasBehind||TuckBelow(st.Target.Handle,st.Foreground))return;
                     }
                 }
                 if(st.WasBehind&&Above(st.Target.Handle,st.Foreground)){
-                    Native.SetWindowPos(st.Target.Handle,new IntPtr(1),0,0,0,0,0x0013);
-                    if(!Above(st.Target.Handle,st.Foreground)&&Native.GetForegroundWindow()==st.Foreground)return;
+                    if(TuckBelow(st.Target.Handle,st.Foreground)&&Native.GetForegroundWindow()==st.Foreground)return;
                 }
             }
             fgNow=Native.GetForegroundWindow();if(fgNow!=IntPtr.Zero)Native.GetWindowThreadProcessId(fgNow,out fgPid);
@@ -1194,14 +1249,18 @@ internal sealed class Engine {
         bool cursorChanged=!externalInput&&(cursor.X!=after.X||cursor.Y!=after.Y);
         bool explicitTarget=o==null||o.Target!=null;
         string suppressedPopup=suppressedPopupInitial;
-        // If a newly spawned child-process popup (e.g. WeChatAppEx mini-program) or target jumped in front while the user wasn't touching input,
+        // If a newly spawned child-process popup (e.g. WeChatAppEx mini-program) or target jumped in front while the user wasn't switching to it,
         // yield foreground back to the user's window from inside the rogue process and tuck it behind immediately!
-        if(explicitTarget&&appTookForeground&&!externalInput&&inputFocusAfter.Window!=IntPtr.Zero&&inputFocusAfter.Window!=foreground){
+        bool userSwitchedToTarget=(externalInput&&InputConflicts(target))||(Human.LastSwitchInput!=0&&InputTracker.Milliseconds(Human.LastSwitchInput)<400);
+        if(explicitTarget&&appTookForeground&&!userSwitchedToTarget&&inputFocusAfter.Window!=IntPtr.Zero&&inputFocusAfter.Window!=foreground){
             IntPtr rogue=inputFocusAfter.Window;
             RecoverForeground(rogue,foreground,guards);
             inputFocusAfter=DesktopInventory.ReadForegroundInput();
             focusChanged=inputFocusAfter.Window!=foreground;
             if(!focusChanged){appTookForeground=false;suppressedPopup=rogue.ToInt64().ToString();keyboardFocusChanged=DesktopInventory.KeyboardFocusChanged(inputFocusBefore,inputFocusAfter);}
+        }
+        if(explicitTarget&&raisedAboveForeground&&!(externalInput&&InputConflicts(target))){
+            if(TuckBelow(target.Handle,foreground))raisedAboveForeground=false;
         }
         if(explicitTarget&&(appTookForeground||raisedAboveForeground||(focusChanged&&!externalInput&&family==null)))Pause("检测到目标程序抢占前台或层级，已暂停；请根据键盘焦点记录核对实际影响。");
         else if(cursorChanged||(externalInput&&InputConflicts(target)))Pause(externalInput?"检测到目标窗口中的用户输入，已暂停。":"检测到系统指针位置变化，已暂停。");

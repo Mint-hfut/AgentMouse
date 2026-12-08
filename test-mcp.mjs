@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHandler, callApp } from './mcp-server.mjs';
+import { createHandler, callApp, serve } from './mcp-server.mjs';
 import { createServer as createPipeServer } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -159,6 +159,30 @@ function live(method, params) {
   // Wait (OCR text_visible polling)
   const waited = JSON.parse((await unified({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'pointer_wait', arguments: { windowId: '555', text: 'Ready', condition: 'text_visible', pollMs: 150, timeoutMs: 2000 } } })).result.content[0].text);
   assert.equal(waited.matched, true); assert.equal(waited.polls, 2);
+}
+
+{
+  // Backpressure-safe large response over low-highWaterMark stdio streams
+  const { PassThrough } = await import('node:stream');
+  const inp = new PassThrough(), out = new PassThrough({ highWaterMark: 1024 }), errOut = new PassThrough();
+  const bigData = 'A'.repeat(256 * 1024);
+  const srv = serve({
+    input: inp,
+    output: out,
+    errorOutput: errOut,
+    call: async req => req.method === 'status'
+      ? { ok: true, result: { backgroundWindowCapture: true, isolatedWindowCapture: true, windowIdentityGuard: true, postActionFrameGuard: true, targetQuarantine: true } }
+      : { ok: true, result: { scope: 'window', observationId: 'obs-big', screenshot: { captureMethod: 'Windows.Graphics.Capture', mimeType: 'image/jpeg', data: bigData } } },
+  });
+  let received = '';
+  out.on('data', chunk => { received += chunk.toString('utf8'); });
+  inp.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }) + '\n');
+  inp.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'pointer_observe', arguments: { windowId: '100', capture: 'window' } } }) + '\n');
+  inp.end();
+  await srv.finished;
+  const parsedLines = received.trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(parsedLines.length, 2);
+  assert.equal(parsedLines[1].result.content[1].data.length, bigData.length);
 }
 
 try {

@@ -7,7 +7,7 @@ internal static class Native {
     internal const uint MOVE=0x200, LEFTDOWN=0x201, LEFTUP=0x202, RIGHTDOWN=0x204, RIGHTUP=0x205;
     internal const uint LEFTDOUBLE=0x203,RIGHTDOUBLE=0x206;
     internal const uint WHEEL=0x20a, CANCELMODE=0x1f;
-    internal const uint ACTIVATE=0x0006,SETFOCUS=0x0007;
+    internal const uint ACTIVATE=0x0006,SETFOCUS=0x0007,KILLFOCUS=0x0008;
     internal const uint MIDDLEDOWN=0x207,MIDDLEUP=0x208,MIDDLEDOUBLE=0x209,XDOWN=0x20B,XUP=0x20C,XDOUBLE=0x20D,HWHEEL=0x20E;
     internal const uint KEYDOWN=0x100,KEYUP=0x101,CHAR=0x102,SYSKEYDOWN=0x104,SYSKEYUP=0x105;
     internal enum Delivery {Done,Pending}

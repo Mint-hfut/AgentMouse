@@ -82,12 +82,12 @@ static BOOL zorder_guard(void) {
 }
 static BOOL active(void) {
     if(!session_alive() || !control->protect)return FALSE;
-    LASTINPUTINFO input={sizeof(input),0};
-    if(!GetLastInputInfo(&input))return FALSE;
-    if(input.dwTime!=control->input_tick){
-        HWND foreground=system_foreground?system_foreground():GetForegroundWindow();DWORD pid=0;
-        GetWindowThreadProcessId(foreground,&pid);
-        if(foreground==target || (control->scope&&pid==GetCurrentProcessId()))return FALSE;
+    HWND foreground=system_foreground?system_foreground():GetForegroundWindow();
+    if(foreground){
+        DWORD fpid=0,fthread=GetWindowThreadProcessId(foreground,&fpid);
+        /* Never spoof GetKeyState/GetKeyboardState/GetForegroundWindow/GetFocus when the user's real OS
+           foreground window is our target, shares this UI thread, or belongs to this process. */
+        if(foreground==target || fthread==GetCurrentThreadId() || fpid==GetCurrentProcessId())return FALSE;
     }
     return TRUE;
 }

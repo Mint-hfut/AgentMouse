@@ -3,8 +3,18 @@ import { connect as connectPipe } from 'node:net';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+
+function logDiagnostic(level, message, error) {
+  try {
+    const dir = process.env.AGENTMOUSE_HOME || join(homedir(), '.agentmouse');
+    mkdirSync(dir, { recursive: true });
+    const detail = error?.stack || (error && error !== message ? String(error) : '');
+    const line = `[${new Date().toISOString()}] [${level}] ${message}${detail ? '\n' + detail : ''}\n`;
+    appendFileSync(join(dir, 'mcp-server.log'), line, { mode: 0o600 });
+  } catch {}
+}
 
 const root = dirname(fileURLToPath(import.meta.url));
 const version = existsSync(join(root, 'package.json')) ? JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version : 'source';
@@ -624,20 +634,51 @@ class PipeConnection {
   }
   close() {
     this.verifiedStatus = null;
-    if (this.socket) { try { this.socket.destroy(); } catch {} this.socket = null; }
+    this.buffer = '';
+    const sock = this.socket;
+    this.socket = null;
+    const cur = this.inflight;
+    this.inflight = null;
+    if (cur) cur.reject(new Error('Pipe closed'));
+    if (sock) { try { sock.destroy(); } catch {} }
   }
   open() {
-    if (this.socket && !this.socket.destroyed) return Promise.resolve(this.socket);
+    if (this.socket && !this.socket.destroyed && this.socket.writable) return Promise.resolve(this.socket);
     return new Promise((resolve, reject) => {
       const socket = connectPipe('\\\\.\\pipe\\' + this.name);
       socket.setEncoding('utf8');
-      const onError = error => {
-        if (error.code === 'ENOENT') reject(Object.assign(new Error('AgentMouse 控制器尚未启动。请直接调用 MCP 工具 pointer_open(allowInput=true) 自动启动，切勿搜索磁盘或手动运行 AgentMouse.exe。'), { code: 'not_running' }));
-        else reject(error);
+      let connected = false;
+      let settled = false;
+      const drop = err => {
+        if (this.socket === socket) this.socket = null;
+        this.verifiedStatus = null;
+        this.buffer = '';
+        const cur = this.inflight; this.inflight = null;
+        if (cur) cur.reject(err || new Error('Pipe disconnected'));
       };
-      socket.once('error', onError);
+      // Always keep a persistent error handler attached from socket creation onward so late/double socket errors never crash Node.
+      socket.on('error', error => {
+        if (!connected) {
+          if (settled) return;
+          settled = true;
+          if (error.code === 'ENOENT') reject(Object.assign(new Error('AgentMouse 控制器尚未启动。请直接调用 MCP 工具 pointer_open(allowInput=true) 自动启动，切勿搜索磁盘或手动运行 AgentMouse.exe。'), { code: 'not_running' }));
+          else reject(error);
+          try { socket.destroy(); } catch {}
+          return;
+        }
+        drop(error);
+      });
+      socket.on('close', () => {
+        if (!connected) {
+          if (!settled) { settled = true; reject(new Error('Pipe closed before connect')); }
+          return;
+        }
+        drop(new Error('Pipe closed'));
+      });
       socket.once('connect', () => {
-        socket.removeListener('error', onError);
+        if (settled) { try { socket.destroy(); } catch {} return; }
+        connected = true;
+        settled = true;
         this.socket = socket;
         this.buffer = '';
         socket.on('data', chunk => {
@@ -650,33 +691,43 @@ class PipeConnection {
             if (cur) cur.resolve(line);
           }
         });
-        const drop = err => {
-          if (this.socket === socket) this.socket = null;
-          this.verifiedStatus = null;
-          const cur = this.inflight; this.inflight = null;
-          if (cur) cur.reject(err || new Error('Pipe disconnected'));
-        };
-        socket.on('error', drop);
-        socket.on('close', () => drop(new Error('Pipe closed')));
         resolve(socket);
       });
     });
   }
   async sendOnce(payload, timeoutMs = 15000) {
     const socket = await this.open();
+    if (socket.destroyed || !socket.writable) throw new Error('Pipe not writable');
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = line => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { resolve(JSON.parse(line)); } catch { reject(new Error('Invalid app response')); }
+      };
+      const fail = err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
       const timer = setTimeout(() => {
         if (this.inflight?.reject === fail) this.inflight = null;
         this.close();
-        reject(Object.assign(new Error('响应超时，动作结果未知。请先观察，不要自动重试。'), { code: 'response_timeout' }));
+        fail(Object.assign(new Error('响应超时，动作结果未知。请先观察，不要自动重试。'), { code: 'response_timeout' }));
       }, timeoutMs);
-      const done = line => { clearTimeout(timer); try { resolve(JSON.parse(line)); } catch { reject(new Error('Invalid app response')); } };
-      const fail = err => { clearTimeout(timer); reject(err); };
       this.inflight = { resolve: done, reject: fail };
       try {
-        socket.write(payload + '\n', err => { if (err) { this.inflight = null; fail(err); } });
+        socket.write(payload + '\n', err => {
+          if (err) {
+            if (this.inflight?.reject === fail) this.inflight = null;
+            fail(err);
+          }
+        });
       } catch (err) {
-        this.inflight = null; fail(err);
+        if (this.inflight?.reject === fail) this.inflight = null;
+        fail(err);
       }
     });
   }
@@ -799,6 +850,33 @@ async function openApp(allowInput = false) {
   }
 }
 
+function writeLine(output, text) {
+  return new Promise(resolve => {
+    if (!output || output.destroyed || output.writableEnded) { resolve(false); return; }
+    let settled = false;
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      output.removeListener?.('drain', onDrain);
+      output.removeListener?.('error', onErr);
+      output.removeListener?.('close', onClose);
+      resolve(ok);
+    };
+    const onDrain = () => finish(true);
+    const onErr = () => finish(false);
+    const onClose = () => finish(false);
+    try {
+      const ok = output.write(text);
+      if (ok !== false) { resolve(true); return; }
+      output.once?.('drain', onDrain);
+      output.once?.('error', onErr);
+      output.once?.('close', onClose);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 export function serve({ input = process.stdin, output = process.stdout, errorOutput = process.stderr, call = callApp } = {}) {
   let usedInput = false, usedCapture = false, closed = false, cleanup;
   const inputMethods = new Set(['move', 'hover', 'click', 'scroll', 'drag', 'type', 'key', 'scroll_find']);
@@ -813,6 +891,8 @@ export function serve({ input = process.stdin, output = process.stdout, errorOut
     if (request.method === 'pause' && response.ok) { usedInput = false; usedCapture = false; }
     return response;
   });
+  input.on?.('error', err => { logDiagnostic('stdin-error', err?.message || 'stdin error', err); });
+  output.on?.('error', err => { logDiagnostic('stdout-error', err?.message || 'stdout error', err); });
   const lines = createInterface({ input, crlfDelay: Infinity });
   function release() {
     closed = true;
@@ -829,12 +909,12 @@ export function serve({ input = process.stdin, output = process.stdout, errorOut
         if (line.length > 128 * 1024) throw new Error('Request too large');
         response = await handle(JSON.parse(line));
       } catch { response = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON or request too large' } }; }
-      if (response) output.write(`${JSON.stringify(response)}\n`);
+      if (response) await writeLine(output, `${JSON.stringify(response)}\n`);
     };
     let priorityPause = false;
     try { const request = JSON.parse(line); priorityPause = request.method === 'tools/call' && request.params?.name === 'pointer_pause'; } catch {}
-    if (priorityPause) respond().catch(error => { errorOutput.write(`${error.message}\n`); });
-    else queue = queue.then(respond).catch(error => { errorOutput.write(`${error.message}\n`); });
+    if (priorityPause) respond().catch(error => { logDiagnostic('respond-error', error?.message || String(error), error); errorOutput.write(`${error.message}\n`); });
+    else queue = queue.then(respond).catch(error => { logDiagnostic('queue-error', error?.message || String(error), error); errorOutput.write(`${error.message}\n`); });
   });
   const finished = new Promise(resolve => { lines.once('close', async () => { await release(); await queue; resolve(); }); });
   return { release, finished };
@@ -843,5 +923,16 @@ export function serve({ input = process.stdin, output = process.stdout, errorOut
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { browserRouter } = await import('./browser-router.mjs');
   const server = serve({ call: browserRouter(callApp) });
+  process.on('unhandledRejection', reason => {
+    logDiagnostic('unhandledRejection', reason?.message || String(reason), reason);
+    try { process.stderr.write(`AgentMouse MCP unhandledRejection: ${reason?.message || reason}\n`); } catch {}
+  });
+  process.on('uncaughtException', error => {
+    logDiagnostic('uncaughtException', error?.message || String(error), error);
+    try { process.stderr.write(`AgentMouse MCP uncaughtException: ${error?.message || error}\n`); } catch {}
+    if (error?.code === 'EPIPE' && process.stdout?.destroyed) {
+      server.release().finally(() => process.exit(0));
+    }
+  });
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { server.release().finally(() => process.exit(0)); });
 }

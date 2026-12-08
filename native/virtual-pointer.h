@@ -21,6 +21,8 @@ static BOOL (WINAPI *system_cursor_info)(PCURSORINFO);
 static UINT (WINAPI *system_send_input)(UINT,LPINPUT,int);
 static void (WINAPI *system_keyboard_event)(BYTE,BYTE,DWORD,ULONG_PTR);
 static void (WINAPI *system_mouse_event)(DWORD,DWORD,DWORD,DWORD,ULONG_PTR);
+static HHOOK (WINAPI *system_set_windows_hook_w)(int,HOOKPROC,HINSTANCE,DWORD);
+static HHOOK (WINAPI *system_set_windows_hook_a)(int,HOOKPROC,HINSTANCE,DWORD);
 static BOOL (WINAPI *system_track_mouse)(LPTRACKMOUSEEVENT);
 static BOOL (WINAPI *system_translate_message)(const MSG*);
 #define TRACKED_HOVER_LIMIT 8
@@ -270,6 +272,28 @@ static void WINAPI guarded_keyboard_event(BYTE key,BYTE scan,DWORD flags,ULONG_P
 static void WINAPI guarded_mouse_event(DWORD flags,DWORD x,DWORD y,DWORD data,ULONG_PTR extra){
     if(!active())system_mouse_event(flags,x,y,data,extra);
 }
+/* Prevent background VMs / SDL / remote-desktop / game targets from installing global WH_KEYBOARD_LL or
+   WH_MOUSE_LL grab hooks when receiving virtual WM_ACTIVATE/WM_SETFOCUS, which would otherwise swallow
+   the user's host Esc/Ctrl keys globally even after the agent finishes. */
+static BOOL is_global_ll_hook(int idHook,DWORD threadId){
+    return (idHook==WH_KEYBOARD_LL||idHook==WH_MOUSE_LL)&&threadId==0;
+}
+static HHOOK WINAPI guarded_set_windows_hook_w(int idHook,HOOKPROC fn,HINSTANCE mod,DWORD threadId){
+    if(is_global_ll_hook(idHook,threadId)&&(active()||zorder_guard())){
+        InterlockedIncrement(&activation_blocks);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return system_set_windows_hook_w(idHook,fn,mod,threadId);
+}
+static HHOOK WINAPI guarded_set_windows_hook_a(int idHook,HOOKPROC fn,HINSTANCE mod,DWORD threadId){
+    if(is_global_ll_hook(idHook,threadId)&&(active()||zorder_guard())){
+        InterlockedIncrement(&activation_blocks);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return system_set_windows_hook_a(idHook,fn,mod,threadId);
+}
 static BOOL install_pointer_hooks(void){
 #define POINTER_HOOK(name,replacement,original) { MH_STATUS status=MH_CreateHookApi(L"user32",name,(LPVOID)replacement,(LPVOID*)&original); if(status!=MH_OK){pointer_hook_error=__LINE__*100+(UINT)status;return FALSE;} }
     POINTER_HOOK("GetCursorPos",virtual_cursor,system_cursor);
@@ -302,6 +326,8 @@ static BOOL install_pointer_hooks(void){
     POINTER_HOOK("SendInput",guarded_send_input,system_send_input);
     POINTER_HOOK("keybd_event",guarded_keyboard_event,system_keyboard_event);
     POINTER_HOOK("mouse_event",guarded_mouse_event,system_mouse_event);
+    POINTER_HOOK("SetWindowsHookExW",guarded_set_windows_hook_w,system_set_windows_hook_w);
+    POINTER_HOOK("SetWindowsHookExA",guarded_set_windows_hook_a,system_set_windows_hook_a);
     POINTER_HOOK("TrackMouseEvent",virtual_track_mouse,system_track_mouse);
     POINTER_HOOK("TranslateMessage",virtual_translate_message,system_translate_message);
     POINTER_HOOK("GetForegroundWindow",virtual_get_foreground,system_foreground);

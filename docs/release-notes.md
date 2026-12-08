@@ -1,3 +1,15 @@
+# 0.8.3
+
+稳定性与防干扰修复：根治后台虚拟机/SDL 全局键盘劫持、消除误报 `foreground_interference` 并加固 MCP 长连接。
+
+- **彻底防止后台程序劫持宿主机 `Esc` / `Ctrl` 键**：
+  - Guard DLL（`native/virtual-pointer.h`）拦截后台目标进程在保护期间安装全局 `WH_KEYBOARD_LL` / `WH_MOUSE_LL` 钩子，防止 QEMU / SDL2 / 远程桌面 / 游戏在收到后台虚拟激活后持续吞掉宿主机全局快捷键；
+  - `GuardSession` 结束（暂停、切目标、空闲或关闭）时对称补发 `WM_KILLFOCUS` 与 `WM_ACTIVATE(WA_INACTIVE)`，不遗留虚假激活态；
+  - `native/activation-guard.c` 的 `active()` 改为无条件校验真实前台窗口/线程/进程，避免同进程多窗口下误覆盖用户前台的 `Ctrl` 与焦点；
+  - `InputTracker` 改由 RawInput 跟踪按键按下状态，不再调用 `GetAsyncKeyState(0x08..0xDF)` 消费其他应用的按键锁存位。
+- **修复后台长输入误报 `foreground_interference`**：当真实前台窗口未变化且后台目标仅层级越界（`above=True`）时，无论用户是否在别处移动鼠标/打字，均自动清除意外 TopMost 并静默压回前景下方；用户主动切换无关前景窗口时自动更新比对基准。
+- **加固 `mcp-server.mjs` 长连接与诊断**：持久命名管道 `PipeConnection` 全程挂接错误监听与幂等状态管理；stdout 大图响应采用背压安全写入（`drain`）；新增 `uncaughtException` / `unhandledRejection` 防护与 `%USERPROFILE%\.agentmouse\mcp-server.log` 诊断日志落盘。
+
 # 0.8.2
 
 维护更新：补齐 Claude 桌面版全形态原生插件、DSH 原生插件包与 Windows `.cmd` 健壮性修复。
@@ -30,6 +42,18 @@ AgentMouse 正式版发布：面向 AI Agent 的真后台、零干扰桌面与�
 - **20 个统一 MCP 工具**：提供 `pointer_batch`（1–30 步单次连招）、`pointer_read_text` / `pointer_scroll_find` / `pointer_wait`（零图像 Token 本地 Windows OCR）、`pointer_observe(useUiTree=true)` 可选控件编号、`pointer_multi_select` / `pointer_multi_edit` 以及局部像素 Diff + OCR 自动核验。
 - **5 秒引导安装 Chrome 后台扩展**：新增 `install-chrome-extension.cmd` 与 `node agentmouse.mjs browser-install`，一键复制目录、打开 `chrome://extensions` 并实时检测连入，解锁非当前激活标签页与最小化 Chrome 窗口的后台操控。
 - **单一轻量化 Windows x64 安装包**：统一为纯 Node.js MCP + 原生控制器（`AgentMouse-0.8.0-windows-x64.zip` + SHA-256 校验），零 Python / `uv` 依赖。
+
+# 0.8.3
+
+稳定性与防干扰修复：根治后台虚拟机/SDL 全局键盘劫持、消除误报 `foreground_interference` 并加固 MCP 长连接。
+
+- **彻底防止后台程序劫持宿主机 `Esc` / `Ctrl` 键**：
+  - Guard DLL（`native/virtual-pointer.h`）拦截后台目标进程在保护期间安装全局 `WH_KEYBOARD_LL` / `WH_MOUSE_LL` 钩子，防止 QEMU / SDL2 / 远程桌面 / 游戏在收到后台虚拟激活后持续吞掉宿主机全局快捷键；
+  - `GuardSession` 结束（暂停、切目标、空闲或关闭）时对称补发 `WM_KILLFOCUS` 与 `WM_ACTIVATE(WA_INACTIVE)`，不遗留虚假激活态；
+  - `native/activation-guard.c` 的 `active()` 改为无条件校验真实前台窗口/线程/进程，避免同进程多窗口下误覆盖用户前台的 `Ctrl` 与焦点；
+  - `InputTracker` 改由 RawInput 跟踪按键按下状态，不再调用 `GetAsyncKeyState(0x08..0xDF)` 消费其他应用的按键锁存位。
+- **修复后台长输入误报 `foreground_interference`**：当真实前台窗口未变化且后台目标仅层级越界（`above=True`）时，无论用户是否在别处移动鼠标/打字，均自动清除意外 TopMost 并静默压回前景下方；用户主动切换无关前景窗口时自动更新比对基准。
+- **加固 `mcp-server.mjs` 长连接与诊断**：持久命名管道 `PipeConnection` 全程挂接错误监听与幂等状态管理；stdout 大图响应采用背压安全写入（`drain`）；新增 `uncaughtException` / `unhandledRejection` 防护与 `%USERPROFILE%\.agentmouse\mcp-server.log` 诊断日志落盘。
 
 # 0.8.2
 
